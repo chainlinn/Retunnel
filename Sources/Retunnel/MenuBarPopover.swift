@@ -5,6 +5,7 @@ import RetunnelCore
 struct MenuBarPopoverView: View {
     @ObservedObject var controller: RetunnelController
     @ObservedObject var updater: UpdateManager
+    @ObservedObject private var l10n = LocalizationStore.shared
     let onOpenTopology: () -> Void
     @State private var copiedLinkId: String?
     @Environment(\.colorScheme) private var colorScheme
@@ -45,8 +46,8 @@ struct MenuBarPopoverView: View {
                             .foregroundStyle(.tertiary)
                     }
                     Text(controller.activeLinks.isEmpty
-                         ? "\(max(0, controller.topology.nodes.count - 1)) 台 SSH 主机就绪"
-                         : "\(controller.activeLinks.count) 条反向隧道生效中")
+                         ? L10n.tr("\(max(0, controller.topology.nodes.count - 1)) 台 SSH 主机就绪", "\(max(0, controller.topology.nodes.count - 1)) SSH hosts ready")
+                         : L10n.tr("\(controller.activeLinks.count) 条反向隧道生效中", "\(controller.activeLinks.count) reverse tunnel(s) active"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(controller.activeLinks.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(emerald))
                 }
@@ -59,7 +60,7 @@ struct MenuBarPopoverView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "circle.hexagongrid.fill")
                             .font(.system(size: 10.5))
-                        Text("拓扑画布")
+                        Text(L10n.tr("拓扑画布", "Topology"))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .padding(.horizontal, 10)
@@ -89,10 +90,10 @@ struct MenuBarPopoverView: View {
                             .font(.system(size: 18, weight: .medium))
                             .foregroundStyle(.tertiary)
                     }
-                    Text("当前无生效的反向 SSH 通道")
+                    Text(L10n.tr("当前无生效的反向 SSH 通道", "No active reverse SSH relays"))
                         .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
-                    Text("打开中心发散拓扑画布，拖拽任意两台设备即可免密连通")
+                    Text(L10n.tr("打开中心发散拓扑画布，拖拽任意两台设备即可免密连通", "Open Topology and drag between any two nodes to connect passwordlessly"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
@@ -137,7 +138,7 @@ struct MenuBarPopoverView: View {
                     Button(role: .destructive) {
                         controller.killAll()
                     } label: {
-                        Label("全部断开", systemImage: "bolt.slash.fill")
+                        Label(L10n.tr("全部断开", "Disconnect All"), systemImage: "bolt.slash.fill")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -153,7 +154,7 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("重新读取 ~/.ssh/config")
+                .help(L10n.tr("重新读取 ~/.ssh/config", "Reload ~/.ssh/config"))
 
                 Button {
                     Task { await updater.checkForUpdates(userInitiated: true) }
@@ -163,11 +164,24 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
-                .help("检查 GitHub 新版本")
+                .help(L10n.tr("检查 GitHub 新版本", "Check for GitHub updates"))
+
+                Button {
+                    l10n.toggleQuickLanguage()
+                } label: {
+                    Text(l10n.isEnglish ? "EN" : "中")
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 4))
+                }
+                .buttonStyle(.plain)
+                .help(L10n.tr("Switch UI to English / 切换英文界面", "切换简体中文 / Switch to Chinese"))
 
                 Spacer()
 
-                Button("退出") {
+                Button(L10n.tr("退出", "Quit")) {
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderless)
@@ -190,14 +204,14 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(cyanAccent)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("发现新版本 v\(rel.version)")
+                    Text(L10n.tr("发现新版本 v\(rel.version)", "Update Available: v\(rel.version)"))
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("GitHub Releases SHA-256 校验更新")
+                    Text(L10n.tr("GitHub Releases SHA-256 校验更新", "SHA-256 verified release on GitHub"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("更新并重启") {
+                Button(L10n.tr("更新并重启", "Update & Restart")) {
                     Task {
                         await updater.downloadAndInstall(release: rel) {
                             await controller.shutdownAllForQuit()
@@ -211,13 +225,13 @@ struct MenuBarPopoverView: View {
             .padding(.vertical, 8)
             .background(cyanAccent.opacity(0.08))
         case .checking:
-            statusStrip(icon: nil, spinning: true, text: "正在检查 GitHub 更新…")
+            statusStrip(icon: nil, spinning: true, text: L10n.tr("正在检查 GitHub 更新…", "Checking GitHub for updates…"))
         case .downloading(let v):
-            statusStrip(icon: nil, spinning: true, text: "正在下载 v\(v) 并校验 SHA-256…")
+            statusStrip(icon: nil, spinning: true, text: L10n.tr("正在下载 v\(v) 并校验 SHA-256…", "Downloading v\(v) & verifying SHA-256…"))
         case .installing(let v):
-            statusStrip(icon: nil, spinning: true, text: "正在安装 v\(v) 并重启…")
+            statusStrip(icon: nil, spinning: true, text: L10n.tr("正在安装 v\(v) 并重启…", "Installing v\(v) & relaunching…"))
         case .upToDate(let v):
-            statusStrip(icon: "checkmark.circle.fill", iconColor: emerald, spinning: false, text: "已是最新版本 v\(v)")
+            statusStrip(icon: "checkmark.circle.fill", iconColor: emerald, spinning: false, text: L10n.tr("已是最新版本 v\(v)", "Up to date (v\(v))"))
         case .error(let msg):
             statusStrip(icon: "exclamationmark.triangle", iconColor: .orange, spinning: false, text: msg)
         case .idle:
@@ -287,11 +301,11 @@ struct MenuBarPopoverView: View {
                             .lineLimit(1)
                     }
                 case .failed:
-                    Text("失败")
+                    Text(L10n.tr("失败", "Failed"))
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundStyle(.red)
                 case .stopping:
-                    Text("断开中")
+                    Text(L10n.tr("断开中", "Stopping"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -304,12 +318,12 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.red.opacity(0.9))
                         .lineLimit(2)
                     Spacer()
-                    Button("重试") {
+                    Button(L10n.tr("重试", "Retry")) {
                         controller.createRelay(consumerId: link.consumerId, providerId: link.providerId, ttl: link.requestedTTL)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    Button("清除") {
+                    Button(L10n.tr("清除", "Dismiss")) {
                         controller.dismissFailed(linkId: link.id)
                     }
                     .buttonStyle(.borderless)
@@ -317,7 +331,11 @@ struct MenuBarPopoverView: View {
                 }
             } else if let cmd = link.sshCommand {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("在 \(link.consumerName) 终端粘贴回车，即可\(link.agentMode?.isActive == true ? "免密" : "")连入 \(link.providerName)")
+                    Text(
+                        link.agentMode?.isActive == true
+                            ? L10n.tr("在 \(link.consumerName) 终端粘贴回车，即可免密连入 \(link.providerName)", "Paste in \(link.consumerName) Terminal to connect passwordlessly to \(link.providerName)")
+                            : L10n.tr("在 \(link.consumerName) 终端粘贴回车，即可连入 \(link.providerName)", "Paste in \(link.consumerName) Terminal to reach \(link.providerName)")
+                    )
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
@@ -338,12 +356,12 @@ struct MenuBarPopoverView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .help("在终端打开 \(link.consumerName)")
+                        .help(L10n.tr("在终端打开 \(link.consumerName)", "Open \(link.consumerName) in Terminal"))
 
                         Button {
                             copyText(cmd, id: link.id)
                         } label: {
-                            Text(copiedLinkId == link.id ? "已复制" : "复制")
+                            Text(copiedLinkId == link.id ? L10n.tr("已复制", "Copied") : L10n.tr("复制", "Copy"))
                                 .font(.system(size: 10.5, weight: .medium))
                         }
                         .buttonStyle(.bordered)
@@ -363,13 +381,13 @@ struct MenuBarPopoverView: View {
                         }
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
-                        .help("立即断开")
+                        .help(L10n.tr("立即断开", "Disconnect now"))
                     }
                 }
             } else if link.state.isLive {
                 HStack {
                     Spacer()
-                    Button("取消") {
+                    Button(L10n.tr("取消", "Cancel")) {
                         controller.disconnect(linkId: link.id)
                     }
                     .buttonStyle(.borderless)

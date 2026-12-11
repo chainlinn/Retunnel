@@ -200,13 +200,13 @@ public enum RetunnelSSHConfigSync {
     ) throws {
         guard RemoteHostDiscovery.isSafeToken(alias),
               RemoteHostDiscovery.isSafeToken(proxyJump) else {
-            throw NSError(domain: "RetunnelSSHConfigSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "主机别名包含不安全字符"])
+            throw NSError(domain: "RetunnelSSHConfigSync", code: 1, userInfo: [NSLocalizedDescriptionKey: L10n.tr("主机别名包含不安全字符", "Host alias contains unsafe characters")])
         }
         if let h = hostName, !h.isEmpty, !RemoteHostDiscovery.isSafeToken(h) {
-            throw NSError(domain: "RetunnelSSHConfigSync", code: 2, userInfo: [NSLocalizedDescriptionKey: "HostName 包含不安全字符"])
+            throw NSError(domain: "RetunnelSSHConfigSync", code: 2, userInfo: [NSLocalizedDescriptionKey: L10n.tr("HostName 包含不安全字符", "HostName contains unsafe characters")])
         }
         if let u = user, !u.isEmpty, !RemoteHostDiscovery.isSafeToken(u) {
-            throw NSError(domain: "RetunnelSSHConfigSync", code: 3, userInfo: [NSLocalizedDescriptionKey: "User 包含不安全字符"])
+            throw NSError(domain: "RetunnelSSHConfigSync", code: 3, userInfo: [NSLocalizedDescriptionKey: L10n.tr("User 包含不安全字符", "User contains unsafe characters")])
         }
 
         let fm = FileManager.default

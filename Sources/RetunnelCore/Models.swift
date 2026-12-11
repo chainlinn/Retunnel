@@ -15,8 +15,10 @@ public enum NodeAccessMode: Equatable, Hashable, Sendable {
     public var shortBadge: String? {
         switch self {
         case .nativeConfig: return nil
-        case .activatedProxyJump(_, let persisted): return persisted ? "已同步" : "借道"
-        case .activatedJumpCredential: return "跳板凭证"
+        case .activatedProxyJump(_, let persisted):
+            return persisted ? L10n.tr("已同步", "Synced") : L10n.tr("借道", "Relay")
+        case .activatedJumpCredential:
+            return L10n.tr("跳板凭证", "Jump Key")
         }
     }
 }
@@ -263,7 +265,7 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         createdAt: Date = Date(),
         expiresAt: Date,
         deadline: ContinuousClock.Instant? = nil,
-        state: RelayState = .connecting(stage: "正在建立反向隧道…")
+        state: RelayState = .connecting(stage: L10n.tr("正在建立反向隧道…", "Establishing reverse tunnel…"))
     ) {
         self.id = id
         self.consumerId = consumerId

@@ -24,6 +24,7 @@ private extension CubicArc {
 struct TopologyCanvasView: View {
     @ObservedObject var controller: RetunnelController
     @ObservedObject var updater: UpdateManager
+    @ObservedObject private var l10n = LocalizationStore.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
 
@@ -286,7 +287,7 @@ struct TopologyCanvasView: View {
                 .font(.system(size: 13.5, weight: .semibold))
                 .foregroundStyle(theme.accentColor)
 
-            Text("Retunnel 拓扑")
+            Text(L10n.tr("Retunnel 拓扑", "Retunnel Topology"))
                 .font(.system(size: 13, weight: .semibold))
 
             HStack(spacing: 5) {
@@ -318,7 +319,7 @@ struct TopologyCanvasView: View {
                             }
                         }
                     } label: {
-                        Text("升级 v\(rel.version)")
+                        Text(L10n.tr("升级 v\(rel.version)", "Update v\(rel.version)"))
                             .font(.system(size: 11, weight: .medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3.5)
@@ -329,7 +330,7 @@ struct TopologyCanvasView: View {
                 }
 
                 headerGhostButton(
-                    title: controller.isDiscovering ? "扫描中" : "发现外围",
+                    title: controller.isDiscovering ? L10n.tr("扫描中", "Scanning") : L10n.tr("发现外围", "Discover"),
                     icon: "antenna.radiowaves.left.and.right",
                     spinning: controller.isDiscovering,
                     disabled: controller.isDiscovering
@@ -338,7 +339,7 @@ struct TopologyCanvasView: View {
                 }
 
                 headerGhostButton(
-                    title: controller.isProbing ? "探测中" : "测连通",
+                    title: controller.isProbing ? L10n.tr("探测中", "Probing") : L10n.tr("测连通", "Probe"),
                     icon: "waveform.path.ecg",
                     spinning: controller.isProbing,
                     disabled: controller.isProbing
@@ -346,16 +347,33 @@ struct TopologyCanvasView: View {
                     controller.probeAllNodes()
                 }
 
-                headerGhostButton(title: "刷新", icon: "arrow.clockwise") {
+                headerGhostButton(title: L10n.tr("刷新", "Reload"), icon: "arrow.clockwise") {
                     controller.reloadConfig()
                     resetCamera()
                 }
 
                 if isPannedOrZoomed {
-                    headerGhostButton(title: "归位", icon: "scope") {
+                    headerGhostButton(title: L10n.tr("归位", "Center"), icon: "scope") {
                         resetCamera()
                     }
                 }
+
+                Button {
+                    l10n.toggleQuickLanguage()
+                } label: {
+                    Text(l10n.isEnglish ? "EN" : "中")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(theme.borderSubtle, lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(L10n.tr("Switch to English / 切换英文", "切换简体中文 / Switch to Chinese"))
 
                 if !controller.activeLinks.isEmpty {
                     Button {
@@ -364,7 +382,7 @@ struct TopologyCanvasView: View {
                             selectedLinkId = nil
                         }
                     } label: {
-                        Text("全部断开")
+                        Text(L10n.tr("全部断开", "Stop All"))
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(.red)
                             .padding(.horizontal, 8)
@@ -383,32 +401,32 @@ struct TopologyCanvasView: View {
 
     private var headerStatusText: String {
         let hostCount = max(0, controller.topology.nodes.count - 1)
-        var parts = ["\(hostCount) 台主机"]
+        var parts = [L10n.tr("\(hostCount) 台主机", "\(hostCount) hosts")]
         if !controller.activeLinks.isEmpty {
-            parts.append("\(controller.activeLinks.count) 条反向 SSH")
+            parts.append(L10n.tr("\(controller.activeLinks.count) 条反向 SSH", "\(controller.activeLinks.count) relays"))
         }
         if !controller.ghostHosts.isEmpty {
-            parts.append("+\(controller.ghostHosts.count) 可激活")
+            parts.append(L10n.tr("+\(controller.ghostHosts.count) 可激活", "+\(controller.ghostHosts.count) 1-hop"))
         }
         return parts.joined(separator: " · ")
     }
 
     private var headerHintText: String {
         if let srcId = activeLinkFrom, let src = controller.topology.node(id: srcId) {
-            return "正在从 \(src.displayName) 连线 · 拖向或点击目标节点（Esc 取消）"
+            return L10n.tr("正在从 \(src.displayName) 连线 · 拖向或点击目标节点（Esc 取消）", "Linking from \(src.displayName) · Drag or click target (Esc to cancel)")
         }
         if let gid = hoverNodeId, let ghost = controller.ghostHosts.first(where: { $0.id == gid }) {
-            return "外围 1 跳直连机 \(ghost.alias)（经 \(ghost.viaDisplayName)）· 点击即可激活"
+            return L10n.tr("外围 1 跳直连机 \(ghost.alias)（经 \(ghost.viaDisplayName)）· 点击即可激活", "1-hop outer host \(ghost.alias) via \(ghost.viaDisplayName) · Click to activate")
         }
         if let hid = hoverNodeId, let node = controller.topology.node(id: hid) {
             let childrenCount = controller.topology.staticEdges.filter { $0.from == hid }.count
                 + controller.ghostHosts.filter { $0.viaNodeId == hid }.count
             if childrenCount > 0 {
-                return "\(node.displayName) 下游 \(childrenCount) 台 · 拖曳拉线建立免密反向 SSH"
+                return L10n.tr("\(node.displayName) 下游 \(childrenCount) 台 · 拖曳拉线建立免密反向 SSH", "\(node.displayName) (\(childrenCount) downstream) · Drag to another node for reverse SSH")
             }
-            return "\(node.displayName) · 拖曳拉线到目标节点建立免密反向 SSH"
+            return L10n.tr("\(node.displayName) · 拖曳拉线到目标节点建立免密反向 SSH", "\(node.displayName) · Drag to any node to open reverse SSH")
         }
-        return "拖节点连线建立免密反向 SSH · 双指滑动平移画布"
+        return L10n.tr("拖节点连线建立免密反向 SSH · 双指滑动平移画布", "Drag between nodes for passwordless reverse SSH · Two-finger scroll to pan")
     }
 
     private func headerGhostButton(
@@ -609,8 +627,8 @@ struct TopologyCanvasView: View {
         let identity = controller.nodeIdentities[node.id]
 
         let badgeText: String? = isSource
-            ? "起点"
-            : (isDraftConsumer ? "发起端" : (isDraftProvider ? "目标" : node.accessMode.shortBadge))
+            ? L10n.tr("起点", "Source")
+            : (isDraftConsumer ? L10n.tr("发起端", "From") : (isDraftProvider ? L10n.tr("目标", "Target") : node.accessMode.shortBadge))
         let badgeColor: Color = isDraftProvider ? theme.doneColor : (node.accessMode.isActivatedGhost && !isSource && !isDraftConsumer ? theme.cyanColor : theme.accentColor)
 
         let bgColor: Color = {
@@ -704,13 +722,13 @@ struct TopologyCanvasView: View {
                 Button {
                     controller.openNodeTerminal(node: node)
                 } label: {
-                    Label("在终端打开 \(node.displayName)", systemImage: "terminal")
+                    Label(L10n.tr("在终端打开 \(node.displayName)", "Open \(node.displayName) in Terminal"), systemImage: "terminal")
                 }
 
                 Button {
                     controller.probeNode(id: node.id)
                 } label: {
-                    Label("重新探测连通与指纹", systemImage: "waveform.path.ecg")
+                    Label(L10n.tr("重新探测连通与指纹", "Probe Reachability & Host Key"), systemImage: "waveform.path.ecg")
                 }
 
                 if case .activatedJumpCredential = node.accessMode {
@@ -719,7 +737,7 @@ struct TopologyCanvasView: View {
                     Button {
                         controller.discoverOuterHosts(forNodeId: node.id, silentIfEmpty: false)
                     } label: {
-                        Label("仅扫描 \(node.displayName) 下游主机", systemImage: "antenna.radiowaves.left.and.right")
+                        Label(L10n.tr("仅扫描 \(node.displayName) 下游主机", "Scan \(node.displayName) 1-Hop Hosts"), systemImage: "antenna.radiowaves.left.and.right")
                     }
                     .disabled(controller.isDiscovering)
                 }
@@ -732,7 +750,7 @@ struct TopologyCanvasView: View {
                             if selectedSourceId == node.id { selectedSourceId = nil }
                         }
                     } label: {
-                        Label("取消激活借道", systemImage: "minus.circle")
+                        Label(L10n.tr("取消激活借道", "Deactivate Relay"), systemImage: "minus.circle")
                     }
                 }
             }
@@ -808,7 +826,7 @@ struct TopologyCanvasView: View {
 
                 Spacer(minLength: 4)
 
-                Text(isActivating ? "探活" : "激活")
+                Text(isActivating ? L10n.tr("探活", "Probing") : L10n.tr("激活", "Activate"))
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(isSelected || isHovered ? theme.cyanColor : .secondary)
                     .padding(.horizontal, 5)
@@ -816,7 +834,7 @@ struct TopologyCanvasView: View {
                     .background((isSelected || isHovered ? theme.cyanColor : Color.primary).opacity(0.10), in: Capsule())
             }
 
-            Text(ghost.subtitle.isEmpty ? "经 \(ghost.viaDisplayName)" : ghost.subtitle)
+            Text(ghost.subtitle.isEmpty ? L10n.tr("经 \(ghost.viaDisplayName)", "via \(ghost.viaDisplayName)") : ghost.subtitle)
                 .font(.system(size: 9.5, design: .monospaced))
                 .foregroundStyle(.secondary.opacity(0.8))
                 .lineLimit(1)
@@ -838,7 +856,7 @@ struct TopologyCanvasView: View {
         .blur(radius: (isSelected || isActivating || isHovered) ? 0 : 0.45)
         .animation(.easeOut(duration: 0.16), value: isHovered)
         .animation(.easeOut(duration: 0.16), value: isSelected)
-        .help("经由 \(ghost.viaDisplayName) 发现的 1 跳直连下游主机 \(ghost.alias) · 点击激活")
+        .help(L10n.tr("经由 \(ghost.viaDisplayName) 发现的 1 跳直连下游主机 \(ghost.alias) · 点击激活", "1-hop direct host \(ghost.alias) discovered via \(ghost.viaDisplayName) · Click to activate"))
         .onHover { over in
             if over { hoverNodeId = ghost.id }
             else if hoverNodeId == ghost.id { hoverNodeId = nil }
@@ -855,26 +873,26 @@ struct TopologyCanvasView: View {
     }
 
     private func nodeSubtitle(node: SSHNode, probe: NodeProbeState) -> String {
-        if node.isLocal { return "本机中枢" }
+        if node.isLocal { return L10n.tr("本机中枢", "Local Hub") }
         let rttSuffix: String = {
             if case .reachable(let ms) = probe { return " · \(ms)ms" }
-            if case .unreachable = probe { return " · 不可达" }
+            if case .unreachable = probe { return L10n.tr(" · 不可达", " · Unreachable") }
             return ""
         }()
-        let base = node.subtitle.isEmpty ? "直连 SSH" : node.subtitle
+        let base = node.subtitle.isEmpty ? L10n.tr("直连 SSH", "Direct SSH") : node.subtitle
         return base + rttSuffix
     }
 
     private func nodeTooltip(node: SSHNode, probe: NodeProbeState, identity: HostIdentity?) -> String {
         if node.isLocal {
-            let fp = identity?.shortFingerprint.map { "\n主机指纹：\($0)" } ?? ""
-            return "本机（\(node.effectiveUser)@localhost）— 将任意远端节点拖向此处即可反向连回本机\(fp)"
+            let fp = identity?.shortFingerprint.map { L10n.tr("\n主机指纹：\($0)", "\nHost Key: \($0)") } ?? ""
+            return L10n.tr("本机（\(node.effectiveUser)@localhost）— 将任意远端节点拖向此处即可反向连回本机\(fp)", "This Mac (\(node.effectiveUser)@localhost) — drag any remote node here for reverse SSH back to Mac\(fp)")
         }
         if case .unreachable(let reason) = probe {
-            return "\(node.displayName) · 不可达：\(reason)"
+            return L10n.tr("\(node.displayName) · 不可达：\(reason)", "\(node.displayName) · Unreachable: \(reason)")
         }
-        let fp = identity?.shortFingerprint.map { "\nSSHD 指纹：\($0)" } ?? ""
-        return "\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）\(fp)\n拖曳拉线建立免密反向 SSH · 右键更多操作"
+        let fp = identity?.shortFingerprint.map { L10n.tr("\nSSHD 指纹：\($0)", "\nHost Key: \($0)") } ?? ""
+        return L10n.tr("\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）\(fp)\n拖曳拉线建立免密反向 SSH · 右键更多操作", "\(node.displayName) (\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port))\(fp)\nDrag to connect via passwordless reverse SSH · Right-click for actions")
     }
 
     // MARK: - 4. Midpoint Pill, Legend & Notice Pill
@@ -912,11 +930,11 @@ struct TopologyCanvasView: View {
                         .monospacedDigit()
                         .foregroundStyle(tone)
                 } else if case .connecting = link.state {
-                    Text("建立中…").font(.system(size: 10, weight: .medium))
+                    Text(L10n.tr("建立中…", "Connecting…")).font(.system(size: 10, weight: .medium))
                 } else if case .failed = link.state {
-                    Text("失败").font(.system(size: 10, weight: .semibold)).foregroundStyle(.red)
+                    Text(L10n.tr("失败", "Failed")).font(.system(size: 10, weight: .semibold)).foregroundStyle(.red)
                 } else {
-                    Text("断开中").font(.system(size: 10))
+                    Text(L10n.tr("断开中", "Stopping")).font(.system(size: 10))
                 }
             }
             .padding(.horizontal, 8.5)
@@ -941,7 +959,7 @@ struct TopologyCanvasView: View {
                 Rectangle()
                     .fill(Color.primary.opacity(0.28))
                     .frame(width: 16, height: 1.5)
-                Text("固有 SSH 链路")
+                Text(L10n.tr("固有 SSH 链路", "Direct / Jump SSH"))
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -952,7 +970,7 @@ struct TopologyCanvasView: View {
                     Rectangle().fill(theme.doneColor).frame(width: 4, height: 1.5)
                     Rectangle().fill(theme.doneColor).frame(width: 4, height: 1.5)
                 }
-                Text("免密反向 SSH")
+                Text(L10n.tr("免密反向 SSH", "Reverse SSH Relay"))
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -964,7 +982,7 @@ struct TopologyCanvasView: View {
                         Rectangle().fill(theme.cyanColor.opacity(0.75)).frame(width: 3, height: 1.5)
                         Rectangle().fill(theme.cyanColor.opacity(0.75)).frame(width: 3, height: 1.5)
                     }
-                    Text("外围 1 跳直连机")
+                    Text(L10n.tr("外围 1 跳直连机", "Discovered 1-Hop Host"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -1100,7 +1118,7 @@ struct TopologyCanvasView: View {
     private func openDraft(consumerId: String, providerId: String) {
         guard consumerId != providerId else { return }
         if controller.areSamePhysicalMachine(consumerId, providerId) {
-            controller.showNotice("所选节点指向同一台物理设备，无需建立反向 SSH")
+            controller.showNotice(L10n.tr("所选节点指向同一台物理设备，无需建立反向 SSH", "Selected nodes point to the same physical machine"))
             return
         }
         selectedSourceId = nil

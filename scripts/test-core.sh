@@ -393,7 +393,18 @@ expect(litForCloudDev.contains("cloud-dev->gpu-inner"), "hovering Ring-2 node al
 // 12. RelayLink rsyncCommand generation
 expect(activeLink.rsyncCommand?.contains("rsync -avz") == true && activeLink.rsyncCommand?.contains("-p 51234") == true, "rsyncCommand generated for active link")
 
-print("ALL 12 RETUNNEL CORE TESTS PASSED!")
+// 13. Bilingual Localization switching (zh-Hans <-> en) & system locale detection
+let savedLangPref = LocalizationStore.shared.preference
+defer { LocalizationStore.shared.setLanguage(savedLangPref) }
+LocalizationStore.shared.setLanguage(.en)
+expect(L10n.isEnglish && L10n.tr("中文", "English") == "English", "English mode localization")
+expect(RelayErrorClassifier.classify(stderr: errOut).contains("ssh-agent"), "English error classifier preserves ssh-agent guidance")
+LocalizationStore.shared.setLanguage(.zhHans)
+expect(!L10n.isEnglish && L10n.tr("中文", "English") == "中文", "Chinese mode localization")
+expect(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["en-US"]) == true, "System defaults to English for en-US")
+expect(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["zh-Hans-CN"]) == false, "System defaults to Chinese for zh-Hans")
+
+print("ALL 13 RETUNNEL CORE TESTS PASSED!")
 SWIFT
 
 "$TEST_BIN"

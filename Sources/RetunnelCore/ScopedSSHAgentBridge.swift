@@ -18,9 +18,9 @@ public enum AgentRelayMode: Equatable, Sendable {
 
     public var badgeText: String {
         switch self {
-        case .scopedKey: return "单密钥免密"
-        case .readOnlySessionAgent: return "免密代理"
-        case .unavailable: return "需远端认证"
+        case .scopedKey: return L10n.tr("单密钥免密", "Scoped Key")
+        case .readOnlySessionAgent: return L10n.tr("免密代理", "Read-Only Agent")
+        case .unavailable: return L10n.tr("需远端认证", "Remote Auth")
         }
     }
 }

@@ -118,4 +118,15 @@ final class RetunnelCoreTests: XCTestCase {
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         )
     }
+
+    func testBilingualLocalizationResolution() {
+        XCTAssertTrue(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["en-US"]))
+        XCTAssertFalse(AppLanguage.system.resolvedIsEnglish(preferredLanguages: ["zh-Hans-CN"]))
+        let prev = LocalizationStore.shared.preference
+        defer { LocalizationStore.shared.setLanguage(prev) }
+        LocalizationStore.shared.setLanguage(.en)
+        XCTAssertEqual(L10n.tr("中文", "English"), "English")
+        LocalizationStore.shared.setLanguage(.zhHans)
+        XCTAssertEqual(L10n.tr("中文", "English"), "中文")
+    }
 }

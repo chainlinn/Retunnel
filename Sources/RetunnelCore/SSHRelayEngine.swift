@@ -3,32 +3,33 @@ import Darwin
 import Foundation
 
 public enum RelayErrorClassifier {
-    public static func classify(stderr: String, fallback: String = "反向通道建立失败") -> String {
+    public static func classify(stderr: String, fallback: String? = nil) -> String {
+        let resolvedFallback = fallback ?? L10n.tr("反向通道建立失败", "Failed to establish reverse tunnel")
         let raw = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let low = raw.lowercased()
         if low.contains("remote port forwarding failed") || low.contains("forwarding is disabled") {
-            return "远端拒绝开启反向端口转发（可能受 sshd AllowTcpForwarding/PermitListen 限制）"
+            return L10n.tr("远端拒绝开启反向端口转发（可能受 sshd AllowTcpForwarding/PermitListen 限制）", "Remote host refused reverse port forwarding (check sshd AllowTcpForwarding / PermitListen)")
         }
         if low.contains("administratively prohibited") {
-            return "转发被远端策略拒绝（AllowTcpForwarding / PermitOpen）"
+            return L10n.tr("转发被远端策略拒绝（AllowTcpForwarding / PermitOpen）", "Forwarding rejected by remote sshd policy (AllowTcpForwarding / PermitOpen)")
         }
         if low.contains("permission denied") || low.contains("no more authentication methods") {
-            return "SSH 认证失败，请确认 ssh-agent 已加载密钥且支持免交互登录"
+            return L10n.tr("SSH 认证失败，请确认 ssh-agent 已加载密钥且支持免交互登录", "SSH authentication failed — verify ssh-agent keys and non-interactive login")
         }
         if low.contains("host key verification failed") {
-            return "主机指纹未信任，请先在终端手动 ssh 登录一次确认指纹"
+            return L10n.tr("主机指纹未信任，请先在终端手动 ssh 登录一次确认指纹", "Host key verification failed — run ssh once in Terminal to trust this host key")
         }
         if low.contains("could not resolve hostname") || low.contains("nodename nor servname") {
-            return "无法解析主机地址，请检查网络或 ~/.ssh/config"
+            return L10n.tr("无法解析主机地址，请检查网络或 ~/.ssh/config", "Could not resolve hostname — check network or ~/.ssh/config")
         }
         if low.contains("timed out") {
-            return "SSH 连接超时，请检查网络或跳板机状态"
+            return L10n.tr("SSH 连接超时，请检查网络或跳板机状态", "SSH connection timed out — check network or jump host")
         }
         if low.contains("connection refused") {
-            return "目标拒绝连接（请确认 sshd 正在运行）"
+            return L10n.tr("目标拒绝连接（请确认 sshd 正在运行）", "Connection refused — verify sshd is running on target")
         }
         if low.contains("address already in use") {
-            return "端口或本地桥接 Socket 已被占用，请重试"
+            return L10n.tr("端口或本地桥接 Socket 已被占用，请重试", "Port or local bridge socket already in use; please retry")
         }
         let meaningful = raw
             .components(separatedBy: .newlines)
@@ -40,7 +41,7 @@ public enum RelayErrorClassifier {
         if let first = raw.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) {
             return String(first.prefix(100))
         }
-        return fallback
+        return resolvedFallback
     }
 
     public static func parseAllocatedRemotePort(from text: String, expectedTarget: String? = nil) -> Int? {
@@ -429,8 +430,8 @@ public final class RetunnelController: ObservableObject {
             #!/usr/bin/env bash
             rm -f "$0"
             clear
-            printf '\\033[1;32m✓ Retunnel 已连通\\033[0m  %s → %s\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
-            printf '命令已复制到剪贴板，登录 %s 后直接 \\033[1m⌘V 粘贴回车\\033[0m 即可连入 %s：\\n\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
+            printf '\\033[1;32m✓ \(L10n.tr("Retunnel 已连通", "Retunnel Connected"))\\033[0m  %s → %s\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
+            printf '\(L10n.tr("命令已复制到剪贴板，登录 %s 后直接 \\033[1m⌘V 粘贴回车\\033[0m 即可连入 %s：\\n\\n", "Command copied to clipboard. After logging into %s, press \\033[1m⌘V + Return\\033[0m to reach %s:\\n\\n"))' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
             printf '  \\033[1;36m%s\\033[0m\\n\\n' \(shQuote(cmd))
             exec \(execLine)
             """
@@ -444,9 +445,9 @@ public final class RetunnelController: ObservableObject {
             } else {
                 NSWorkspace.shared.open(scriptURL)
             }
-            showNotice("已在终端打开 \(link.consumerName)，进入后 ⌘V 粘贴回车即可连入 \(link.providerName)", autoDismissAfter: 4.5)
+            showNotice(L10n.tr("已在终端打开 \(link.consumerName)，进入后 ⌘V 粘贴回车即可连入 \(link.providerName)", "Opened \(link.consumerName) in Terminal — press ⌘V + Return to reach \(link.providerName)"), autoDismissAfter: 4.5)
         } catch {
-            showNotice("无法打开终端：\(error.localizedDescription)", autoDismissAfter: 4.0)
+            showNotice(L10n.tr("无法打开终端：\(error.localizedDescription)", "Could not open Terminal: \(error.localizedDescription)"), autoDismissAfter: 4.0)
         }
     }
 
@@ -474,7 +475,7 @@ public final class RetunnelController: ObservableObject {
                 NSWorkspace.shared.open(scriptURL)
             }
         } catch {
-            showNotice("无法打开终端：\(error.localizedDescription)", autoDismissAfter: 4.0)
+            showNotice(L10n.tr("无法打开终端：\(error.localizedDescription)", "Could not open Terminal: \(error.localizedDescription)"), autoDismissAfter: 4.0)
         }
     }
 
@@ -615,7 +616,7 @@ public final class RetunnelController: ObservableObject {
         }
         for (id, cName, pName) in expiredIds {
             disconnect(linkId: id)
-            showNotice("\(cName) ⇢ \(pName) 已到期自动断开", autoDismissAfter: 4.5)
+            showNotice(L10n.tr("\(cName) ⇢ \(pName) 已到期自动断开", "\(cName) ⇢ \(pName) expired and disconnected"), autoDismissAfter: 4.5)
         }
         if !activeLinks.isEmpty {
             displayTick &+= 1
@@ -628,28 +629,28 @@ public final class RetunnelController: ObservableObject {
     @discardableResult
     public func createRelay(consumerId: String, providerId: String, ttl: RelayTTL) -> String? {
         guard consumerId != providerId else {
-            showNotice("不能把节点连向自己")
+            showNotice(L10n.tr("不能把节点连向自己", "Cannot connect a node to itself"))
             return nil
         }
         guard let consumer = topology.node(id: consumerId),
               let provider = topology.node(id: providerId) else {
-            showNotice("节点不存在，请刷新 ~/.ssh/config")
+            showNotice(L10n.tr("节点不存在，请刷新 ~/.ssh/config", "Node not found — refresh ~/.ssh/config"))
             return nil
         }
         guard !consumer.isLocal else {
-            showNotice("本机已可直接正向 ssh \(provider.alias)，无需反向借道")
+            showNotice(L10n.tr("本机已可直接正向 ssh \(provider.alias)，无需反向借道", "This Mac can already ssh \(provider.alias) directly"))
             return nil
         }
         guard !consumer.alias.hasPrefix("-"), (provider.isLocal || !provider.alias.hasPrefix("-")) else {
-            showNotice("SSH 别名格式不合法")
+            showNotice(L10n.tr("SSH 别名格式不合法", "Invalid SSH alias format"))
             return nil
         }
         if areSamePhysicalMachine(consumerId, providerId) {
-            showNotice("\(consumer.displayName) 与 \(provider.displayName) 指向同一台物理设备，无需建隧道")
+            showNotice(L10n.tr("\(consumer.displayName) 与 \(provider.displayName) 指向同一台物理设备，无需建隧道", "\(consumer.displayName) and \(provider.displayName) refer to the same physical machine"))
             return nil
         }
         if let existing = links.first(where: { $0.consumerId == consumerId && $0.providerId == providerId && $0.state.isLive }) {
-            showNotice("\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道")
+            showNotice(L10n.tr("\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道", "Reverse relay \(consumer.displayName) ⇢ \(provider.displayName) is already active"))
             return existing.id
         }
 
@@ -674,7 +675,7 @@ public final class RetunnelController: ObservableObject {
             createdAt: nowDate,
             expiresAt: nowDate.addingTimeInterval(ttl.seconds),
             deadline: nowMono.advanced(by: .seconds(ttl.seconds)),
-            state: .connecting(stage: provider.isLocal ? "正在开启本机回环隧道…" : "正在桥接 \(provider.displayName)…")
+            state: .connecting(stage: provider.isLocal ? L10n.tr("正在开启本机回环隧道…", "Opening local loopback tunnel…") : L10n.tr("正在桥接 \(provider.displayName)…", "Bridging \(provider.displayName)…"))
         )
         links.insert(link, at: 0)
 
@@ -699,7 +700,7 @@ public final class RetunnelController: ObservableObject {
         let baseMono = max(ContinuousClock.now, links[idx].deadline)
         links[idx].deadline = baseMono.advanced(by: .seconds(seconds))
         links[idx].expiresAt = max(Date(), links[idx].expiresAt).addingTimeInterval(seconds)
-        showNotice("已为 \(links[idx].consumerName) ⇢ \(links[idx].providerName) 续期 30 分钟", autoDismissAfter: 3.5)
+        showNotice(L10n.tr("已为 \(links[idx].consumerName) ⇢ \(links[idx].providerName) 续期 30 分钟", "Extended \(links[idx].consumerName) ⇢ \(links[idx].providerName) by 30m"), autoDismissAfter: 3.5)
         refreshMenuBarSummaryOnlyIfChanged()
     }
 
@@ -810,9 +811,9 @@ public final class RetunnelController: ObservableObject {
                 switch res.state {
                 case .reachable(let ms):
                     let fpHint = self.nodeIdentities[id]?.shortFingerprint.map { " · \($0)" } ?? ""
-                    self.showNotice("\(node.displayName) 在线 · \(ms)ms\(fpHint)", autoDismissAfter: 3.5)
+                    self.showNotice(L10n.tr("\(node.displayName) 在线 · \(ms)ms\(fpHint)", "\(node.displayName) online · \(ms)ms\(fpHint)"), autoDismissAfter: 3.5)
                 case .unreachable(let reason):
-                    self.showNotice("\(node.displayName) 不可达：\(reason)", autoDismissAfter: 4.0)
+                    self.showNotice(L10n.tr("\(node.displayName) 不可达：\(reason)", "\(node.displayName) unreachable: \(reason)"), autoDismissAfter: 4.0)
                 case .unknown, .probing:
                     break
                 }
@@ -881,7 +882,7 @@ public final class RetunnelController: ObservableObject {
                 collector.append(d)
             }
 
-            var result: RelayVerificationState = .failed("验证失败")
+            var result: RelayVerificationState = .failed(L10n.tr("验证失败", "Verification failed"))
             do {
                 if try group.launchAndRegister(proc) {
                     let deadline = ContinuousClock.now.advanced(by: .seconds(9))
@@ -891,7 +892,7 @@ public final class RetunnelController: ObservableObject {
                     }
                     if proc.isRunning {
                         proc.terminate()
-                        result = .failed("端到端验证超时")
+                        result = .failed(L10n.tr("端到端验证超时", "End-to-end verification timed out"))
                     } else {
                         try? await Task.sleep(nanoseconds: 30_000_000)
                         if proc.terminationStatus == 0 {
@@ -899,7 +900,7 @@ public final class RetunnelController: ObservableObject {
                             let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
                             result = .verified(rttMs: ms)
                         } else {
-                            result = .failed(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "端到端免密认证未通过"))
+                            result = .failed(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: L10n.tr("端到端免密认证未通过", "Passwordless handshake check failed")))
                         }
                     }
                 }
@@ -917,9 +918,9 @@ public final class RetunnelController: ObservableObject {
                 self.links[liveIdx].verificationState = finalResult
                 switch finalResult {
                 case .verified(let ms):
-                    self.showNotice("端到端验证通过 · \(linkSnap.consumerName) → \(linkSnap.providerName) 免密直通（\(ms)ms）", autoDismissAfter: 4.5)
+                    self.showNotice(L10n.tr("端到端验证通过 · \(linkSnap.consumerName) → \(linkSnap.providerName) 免密直通（\(ms)ms）", "Verified end-to-end · \(linkSnap.consumerName) → \(linkSnap.providerName) (\(ms)ms)"), autoDismissAfter: 4.5)
                 case .failed(let reason):
-                    self.showNotice("端到端验证失败：\(reason)", autoDismissAfter: 4.5)
+                    self.showNotice(L10n.tr("端到端验证失败：\(reason)", "Verification failed: \(reason)"), autoDismissAfter: 4.5)
                 case .idle, .verifying:
                     break
                 }
@@ -1012,7 +1013,7 @@ public final class RetunnelController: ObservableObject {
             return true
         }
         guard !candidates.isEmpty else {
-            if !silentIfEmpty { showNotice("暂无可扫描的在线主机", autoDismissAfter: 3.0) }
+            if !silentIfEmpty { showNotice(L10n.tr("暂无可扫描的在线主机", "No reachable hosts to scan"), autoDismissAfter: 3.0) }
             return
         }
 
@@ -1101,12 +1102,12 @@ public final class RetunnelController: ObservableObject {
                 }
                 self.ghostHosts = mergedGhosts
 
-                let filterSuffix = filteredTotal > 0 ? "（已自动过滤 \(filteredTotal) 台本机/重复/二跳项）" : ""
+                let filterSuffix = filteredTotal > 0 ? L10n.tr("（已自动过滤 \(filteredTotal) 台本机/重复/二跳项）", " (filtered \(filteredTotal) self/dup/2-hop)") : ""
                 let newCount = targetNodeId != nil ? finalGhosts.count : self.ghostHosts.count
                 if newCount > 0 {
-                    self.showNotice("外围雷达发现 \(newCount) 台 1 跳直连下游\(filterSuffix)", autoDismissAfter: 4.5)
+                    self.showNotice(L10n.tr("外围雷达发现 \(newCount) 台 1 跳直连下游\(filterSuffix)", "Discovered \(newCount) 1-hop outer host(s)\(filterSuffix)"), autoDismissAfter: 4.5)
                 } else if !silentIfEmpty {
-                    self.showNotice("未发现新的 1 跳直连下游主机\(filterSuffix)", autoDismissAfter: 3.5)
+                    self.showNotice(L10n.tr("未发现新的 1 跳直连下游主机\(filterSuffix)", "No new 1-hop outer hosts found\(filterSuffix)"), autoDismissAfter: 3.5)
                 }
             }
         }
@@ -1159,7 +1160,7 @@ public final class RetunnelController: ObservableObject {
                     outcome = .failed(reason)
                 }
             case .unknown, .probing:
-                outcome = .failed("探测被取消")
+                outcome = .failed(L10n.tr("探测被取消", "Probe cancelled"))
             }
 
             await MainActor.run { [weak self] in
@@ -1180,7 +1181,7 @@ public final class RetunnelController: ObservableObject {
                             )
                             persisted = true
                         } catch {
-                            self.showNotice("已临时激活 \(ghost.alias)，但写入 retunnel.conf 失败：\(error.localizedDescription)", autoDismissAfter: 4.5)
+                            self.showNotice(L10n.tr("已临时激活 \(ghost.alias)，但写入 retunnel.conf 失败：\(error.localizedDescription)", "Activated \(ghost.alias) in memory, but failed to write retunnel.conf: \(error.localizedDescription)"), autoDismissAfter: 4.5)
                         }
                     }
                     let node = SSHNode(
@@ -1202,8 +1203,8 @@ public final class RetunnelController: ObservableObject {
                     self.mergeProbedIdentity(nodeId: node.id, hostname: rHost, fingerprints: rFps)
                     self.showNotice(
                         persisted
-                            ? "已激活 \(ghost.alias) 并同步到 ~/.ssh/retunnel.conf（终端也可直接 ssh \(ghost.alias)）"
-                            : "已激活借道机 \(ghost.alias)（经 \(ghost.viaDisplayName) 直通 · \(rtt)ms）",
+                            ? L10n.tr("已激活 \(ghost.alias) 并同步到 ~/.ssh/retunnel.conf（终端也可直接 ssh \(ghost.alias)）", "Activated \(ghost.alias) & synced to ~/.ssh/retunnel.conf")
+                            : L10n.tr("已激活借道机 \(ghost.alias)（经 \(ghost.viaDisplayName) 直通 · \(rtt)ms）", "Activated \(ghost.alias) via \(ghost.viaDisplayName) · \(rtt)ms"),
                         autoDismissAfter: 4.5
                     )
 
@@ -1225,11 +1226,11 @@ public final class RetunnelController: ObservableObject {
                     self.probeStates[node.id] = .reachable(rttMs: rtt)
                     self.rebuildEffectiveTopology()
                     self.mergeProbedIdentity(nodeId: node.id, hostname: rHost, fingerprints: rFps)
-                    self.showNotice("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持双向免密反向 SSH · \(rtt)ms）", autoDismissAfter: 4.5)
+                    self.showNotice(L10n.tr("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持双向免密反向 SSH · \(rtt)ms）", "Activated \(ghost.alias) using \(ghost.viaDisplayName)'s agent credentials · \(rtt)ms"), autoDismissAfter: 4.5)
 
                 case .failed(let reason):
                     self.ghostStates[ghost.id] = .failed(reason)
-                    self.showNotice("激活 \(ghost.alias) 失败：\(reason)", autoDismissAfter: 4.5)
+                    self.showNotice(L10n.tr("激活 \(ghost.alias) 失败：\(reason)", "Failed to activate \(ghost.alias): \(reason)"), autoDismissAfter: 4.5)
                 }
             }
         }
@@ -1250,7 +1251,7 @@ public final class RetunnelController: ObservableObject {
         if !ghostHosts.contains(where: { $0.id == rec.ghost.id }) {
             ghostHosts.append(rec.ghost)
         }
-        showNotice("已取消激活 \(rec.node.displayName)，已恢复为外围虚线节点", autoDismissAfter: 3.5)
+        showNotice(L10n.tr("已取消激活 \(rec.node.displayName)，已恢复为外围虚线节点", "Deactivated \(rec.node.displayName)"), autoDismissAfter: 3.5)
     }
 
     // MARK: - Pure OpenSSH Worker (Nonisolated)
@@ -1451,7 +1452,7 @@ public final class RetunnelController: ObservableObject {
         group: ActiveProcessGroup
     ) async -> ProbeResult {
         guard RemoteHostDiscovery.isSafeToken(viaAlias), RemoteHostDiscovery.isSafeToken(targetAlias) else {
-            return ProbeResult(state: .unreachable("主机别名格式不合法"), hostname: nil, fingerprints: [])
+            return ProbeResult(state: .unreachable(L10n.tr("主机别名格式不合法", "Invalid host alias")), hostname: nil, fingerprints: [])
         }
         let start = ContinuousClock.now
         let proc = Process()
@@ -1512,7 +1513,7 @@ public final class RetunnelController: ObservableObject {
             proc.terminate()
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return ProbeResult(state: .unreachable("二级跳板探测超时"), hostname: nil, fingerprints: [])
+            return ProbeResult(state: .unreachable(L10n.tr("二级跳板探测超时", "2-hop probe timed out")), hostname: nil, fingerprints: [])
         }
         try? await Task.sleep(nanoseconds: 30_000_000)
         outPipe.fileHandleForReading.readabilityHandler = nil
@@ -1524,7 +1525,7 @@ public final class RetunnelController: ObservableObject {
             return ProbeResult(state: .reachable(rttMs: ms), hostname: parsed.hostname, fingerprints: parsed.fingerprints)
         }
         return ProbeResult(
-            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "跳板机无法免密连入目标")),
+            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: L10n.tr("跳板机无法免密连入目标", "Jump host cannot reach target passwordlessly"))),
             hostname: nil,
             fingerprints: []
         )
@@ -1681,7 +1682,7 @@ public final class RetunnelController: ObservableObject {
             if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
             outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return ProbeResult(state: .unreachable("连接超时"), hostname: nil, fingerprints: [])
+            return ProbeResult(state: .unreachable(L10n.tr("连接超时", "Connection timed out")), hostname: nil, fingerprints: [])
         }
 
         // Brief drain window for trailing bytes
@@ -1696,7 +1697,7 @@ public final class RetunnelController: ObservableObject {
             return ProbeResult(state: .reachable(rttMs: ms), hostname: parsed.hostname, fingerprints: parsed.fingerprints)
         }
         return ProbeResult(
-            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "无法连通")),
+            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: L10n.tr("无法连通", "Unreachable"))),
             hostname: nil,
             fingerprints: []
         )
@@ -1727,7 +1728,7 @@ public final class RetunnelController: ObservableObject {
 
         if provider.isLocal {
             guard LocalSocketHelper.isLoopbackPortOpen(22, timeoutMs: 300) else {
-                await fail("本机尚未开启「远程登录 (SSH)」，请在 系统设置 → 通用 → 共享 → 远程登录 打开")
+                await fail(L10n.tr("本机尚未开启「远程登录 (SSH)」，请在 系统设置 → 通用 → 共享 → 远程登录 打开", "Remote Login (SSH) is off on this Mac — enable it in System Settings → General → Sharing"))
                 return
             }
             forwardTargetSpec = "127.0.0.1:22"
@@ -1774,7 +1775,7 @@ public final class RetunnelController: ObservableObject {
             leg1.terminationHandler = { [weak controller] _ in
                 leg1ErrPipe.fileHandleForReading.readabilityHandler = nil
                 guard !group.isCancelled else { return }
-                let msg = RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: "\(provider.displayName) 桥接中断")
+                let msg = RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: L10n.tr("\(provider.displayName) 桥接中断", "\(provider.displayName) bridge interrupted"))
                 Task { @MainActor in
                     guard let controller else { return }
                     guard controller.activeGroups[linkId]?.token == group.token else { return }
@@ -1797,7 +1798,7 @@ public final class RetunnelController: ObservableObject {
                 let launched = try group.launchAndRegister(leg1)
                 guard launched else { return }
             } catch {
-                await fail("无法启动到 \(provider.displayName) 的 SSH：\(error.localizedDescription)")
+                await fail(L10n.tr("无法启动到 \(provider.displayName) 的 SSH：\(error.localizedDescription)", "Failed to launch SSH to \(provider.displayName): \(error.localizedDescription)"))
                 return
             }
 
@@ -1808,7 +1809,7 @@ public final class RetunnelController: ObservableObject {
                 if group.isCancelled { return }
                 if !leg1.isRunning {
                     try? await Task.sleep(nanoseconds: 40_000_000)
-                    await fail(RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: "连接 \(provider.displayName) 失败"))
+                    await fail(RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: L10n.tr("连接 \(provider.displayName) 失败", "Failed to connect to \(provider.displayName)")))
                     return
                 }
                 if LocalSocketHelper.isUnixSocketConnectable(sockPath) {
@@ -1818,7 +1819,7 @@ public final class RetunnelController: ObservableObject {
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
             guard ready else {
-                await fail("连接 \(provider.displayName) 超时，请检查网络或认证状态")
+                await fail(L10n.tr("连接 \(provider.displayName) 超时，请检查网络或认证状态", "Timed out connecting to \(provider.displayName)"))
                 return
             }
             forwardTargetSpec = sockPath
@@ -1828,7 +1829,7 @@ public final class RetunnelController: ObservableObject {
                 if let idx = controller.links.firstIndex(where: { $0.id == linkId }),
                    case .connecting = controller.links[idx].state {
                     controller.links[idx].localBridgeSocket = sockPath
-                    controller.links[idx].state = .connecting(stage: "正在向 \(consumer.displayName) 投射反向端口…")
+                    controller.links[idx].state = .connecting(stage: L10n.tr("正在向 \(consumer.displayName) 投射反向端口…", "Opening reverse port on \(consumer.displayName)…"))
                 }
             }
         }
@@ -1910,7 +1911,7 @@ public final class RetunnelController: ObservableObject {
                 if proxy != nil && (low.contains(remoteAgentCandidate.lowercased()) || low.contains("listen path") || low.contains("streamlocal")) {
                     return
                 }
-                let msg = RelayErrorClassifier.classify(stderr: snap, fallback: "\(consumer.displayName) 反向隧道已断开")
+                let msg = RelayErrorClassifier.classify(stderr: snap, fallback: L10n.tr("\(consumer.displayName) 反向隧道已断开", "Reverse tunnel on \(consumer.displayName) closed"))
                 Task { @MainActor in
                     guard let controller else { return }
                     guard controller.activeGroups[linkId]?.token == group.token else { return }
@@ -1938,7 +1939,7 @@ public final class RetunnelController: ObservableObject {
                 }
             } catch {
                 leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
-                return (nil, nil, "无法启动到 \(consumer.displayName) 的 SSH：\(error.localizedDescription)", false)
+                return (nil, nil, L10n.tr("无法启动到 \(consumer.displayName) 的 SSH：\(error.localizedDescription)", "Failed to launch SSH to \(consumer.displayName): \(error.localizedDescription)"), false)
             }
 
             let leg2Deadline = ContinuousClock.now.advanced(by: .seconds(12))
@@ -1980,19 +1981,19 @@ public final class RetunnelController: ObservableObject {
 
         var attempt = await startLeg2(withAgentProxy: preparedAgent?.proxy)
         var finalRemoteAgentSocket: String? = preparedAgent != nil ? remoteAgentCandidate : nil
-        var finalAgentMode: AgentRelayMode = preparedAgent?.proxy.mode ?? .unavailable(reason: "本机未发现可用 SSH 密钥或 Agent")
+        var finalAgentMode: AgentRelayMode = preparedAgent?.proxy.mode ?? .unavailable(reason: L10n.tr("本机未发现可用 SSH 密钥或 Agent", "No usable SSH keys or agent found on this Mac"))
 
         if attempt.streamLocalRejected && !group.isCancelled {
             group.clearAgentProxy()
             preparedAgent = nil
             finalRemoteAgentSocket = nil
-            finalAgentMode = .unavailable(reason: "远端 sshd 禁用了 StreamLocal 转发")
+            finalAgentMode = .unavailable(reason: L10n.tr("远端 sshd 禁用了 StreamLocal 转发", "Remote sshd rejected StreamLocal Unix forwarding"))
             attempt = await startLeg2(withAgentProxy: nil)
         }
 
         guard let leg2 = attempt.proc, let remotePort = attempt.port, leg2.isRunning, !group.isCancelled else {
             if !group.isCancelled {
-                await fail(RelayErrorClassifier.classify(stderr: attempt.stderr, fallback: "在 \(consumer.displayName) 开启反向端口失败"))
+                await fail(RelayErrorClassifier.classify(stderr: attempt.stderr, fallback: L10n.tr("在 \(consumer.displayName) 开启反向端口失败", "Failed to bind reverse port on \(consumer.displayName)")))
             }
             return
         }
@@ -2029,7 +2030,7 @@ public final class RetunnelController: ObservableObject {
             controller.links[idx].state = .active
             controller.syncTimerState()
             if controller.links[idx].sshCommand != nil {
-                controller.showNotice("已连通 · 命令已复制，请去 \(consumer.displayName) 终端粘贴回车", autoDismissAfter: 5.0)
+                controller.showNotice(L10n.tr("已连通 · 命令已复制，请去 \(consumer.displayName) 终端粘贴回车", "Connected · Command copied — paste in \(consumer.displayName) Terminal"), autoDismissAfter: 5.0)
             }
         }
     }

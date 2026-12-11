@@ -261,7 +261,7 @@ public enum TopologyGraph {
 
         if let local = solidNodes.first(where: { $0.isLocal }) {
             layoutNodes.append(LayoutNode(
-                id: local.id, label: local.displayName, subtitle: "本机中枢", iconName: "laptopcomputer",
+                id: local.id, label: local.displayName, subtitle: L10n.tr("本机中枢", "Local Hub"), iconName: "laptopcomputer",
                 isLocal: true, isGhost: false, isMultiHop: false, isActivatedGhost: false, shortBadge: nil,
                 ring: 0, parentId: nil, w: hubSize.width, h: hubSize.height, cx: 0, cy: 0
             ))

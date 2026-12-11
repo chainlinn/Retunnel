@@ -58,6 +58,7 @@ struct SheetCloseButton: View {
 /// while still keeping click-to-link active for picking a second target node).
 struct NodeQuickInspectorSheet: View {
     @ObservedObject var controller: RetunnelController
+    @ObservedObject private var l10n = LocalizationStore.shared
     let node: SSHNode
     let theme: RetunnelTheme
     let onDismiss: () -> Void
@@ -86,7 +87,7 @@ struct NodeQuickInspectorSheet: View {
                         .padding(.horizontal, 7)
                         .padding(.vertical, 1.5)
                         .background(theme.doneColor.opacity(0.12), in: Capsule())
-                        .help("SSHD 主机公钥指纹（纯 SSH 物理身份）：\(identity?.primaryFingerprint ?? fp)")
+                        .help(L10n.tr("SSHD 主机公钥指纹（纯 SSH 物理身份）：\(identity?.primaryFingerprint ?? fp)", "SSHD Host Key Fingerprint (physical identity): \(identity?.primaryFingerprint ?? fp)"))
                 }
 
                 if case .reachable(let ms) = probe {
@@ -106,8 +107,8 @@ struct NodeQuickInspectorSheet: View {
                 Spacer()
 
                 Text(node.isLocal
-                     ? "再点击任意远端节点，即可让它反向连回本机"
-                     : "已选为发起端 · 再点击另一节点建反向 SSH（Esc 取消）")
+                     ? L10n.tr("再点击任意远端节点，即可让它反向连回本机", "Click any remote node to grant reverse SSH access back to this Mac")
+                     : L10n.tr("已选为发起端 · 再点击另一节点建反向 SSH（Esc 取消）", "Selected as source · Click target node to create reverse SSH (Esc to cancel)"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -118,7 +119,7 @@ struct NodeQuickInspectorSheet: View {
             HStack(spacing: 8) {
                 if node.isLocal {
                     let ipPreview = controller.localIdentity.localAddresses.sorted().prefix(2).joined(separator: " · ")
-                    Text("本机地址：\(ipPreview.isEmpty ? "localhost" : ipPreview)")
+                    Text(L10n.tr("本机地址：\(ipPreview.isEmpty ? "localhost" : ipPreview)", "Local: \(ipPreview.isEmpty ? "localhost" : ipPreview)"))
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -142,7 +143,7 @@ struct NodeQuickInspectorSheet: View {
                     Button {
                         controller.openNodeTerminal(node: node)
                     } label: {
-                        Label("打开终端", systemImage: "terminal")
+                        Label(L10n.tr("打开终端", "Terminal"), systemImage: "terminal")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -154,7 +155,7 @@ struct NodeQuickInspectorSheet: View {
                         Button {
                             controller.discoverOuterHosts(forNodeId: node.id, silentIfEmpty: false)
                         } label: {
-                            Label("扫描下游", systemImage: "antenna.radiowaves.left.and.right")
+                            Label(L10n.tr("扫描下游", "Scan 1-Hop"), systemImage: "antenna.radiowaves.left.and.right")
                                 .font(.system(size: 11, weight: .medium))
                         }
                         .buttonStyle(.bordered)
@@ -165,7 +166,7 @@ struct NodeQuickInspectorSheet: View {
                     Button {
                         controller.probeNode(id: node.id)
                     } label: {
-                        Label(isProbing ? "探测中…" : "探测指纹", systemImage: "waveform.path.ecg")
+                        Label(isProbing ? L10n.tr("探测中…", "Probing…") : L10n.tr("探测指纹", "Probe ID"), systemImage: "waveform.path.ecg")
                             .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -173,7 +174,7 @@ struct NodeQuickInspectorSheet: View {
                     .disabled(isProbing)
 
                     if node.accessMode.isActivatedGhost {
-                        Button("取消激活", role: .destructive) {
+                        Button(L10n.tr("取消激活", "Deactivate"), role: .destructive) {
                             withAnimation(.snappy(duration: 0.18)) {
                                 controller.deactivateNode(id: node.id)
                                 onDismiss()
@@ -194,6 +195,7 @@ struct NodeQuickInspectorSheet: View {
 /// Docked sheet for activating a discovered 1st-hop outer ghost host.
 struct GhostActivationSheet: View {
     @ObservedObject var controller: RetunnelController
+    @ObservedObject private var l10n = LocalizationStore.shared
     let ghost: DiscoveredGhostHost
     @Binding var persistToConfig: Bool
     let theme: RetunnelTheme
@@ -209,9 +211,9 @@ struct GhostActivationSheet: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
                 Circle().strokeBorder(theme.cyanColor, lineWidth: 1.5).frame(width: 7, height: 7)
-                Text("激活外围直连机 · \(ghost.alias)")
+                Text(L10n.tr("激活外围直连机 · \(ghost.alias)", "Activate 1-Hop Relay · \(ghost.alias)"))
                     .font(.system(size: 12.5, weight: .semibold))
-                Text("经由 \(ghost.viaDisplayName)")
+                Text(L10n.tr("经由 \(ghost.viaDisplayName)", "via \(ghost.viaDisplayName)"))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(theme.cyanColor)
                     .padding(.horizontal, 7)
@@ -223,7 +225,7 @@ struct GhostActivationSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("仅 1 跳直连下游 · 默认仅内存生效 · 0 改动远端")
+                Text(L10n.tr("仅 1 跳直连下游 · 默认仅内存生效 · 0 改动远端", "1-hop direct downstream · In-memory default · Zero remote edits"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                 SheetCloseButton(action: onDismiss)
@@ -231,7 +233,7 @@ struct GhostActivationSheet: View {
 
             HStack(spacing: 10) {
                 Toggle(isOn: $persistToConfig) {
-                    Text("同时同步到 ~/.ssh/retunnel.conf（系统终端也可直接 ssh \(ghost.alias)）")
+                    Text(L10n.tr("同时同步到 ~/.ssh/retunnel.conf（系统终端也可直接 ssh \(ghost.alias)）", "Also sync to ~/.ssh/retunnel.conf (enables `ssh \(ghost.alias)` in Terminal)"))
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -240,7 +242,7 @@ struct GhostActivationSheet: View {
 
                 Spacer()
 
-                Button("隐藏") {
+                Button(L10n.tr("隐藏", "Hide")) {
                     withAnimation(.snappy(duration: 0.18)) {
                         controller.dismissGhostHost(id: ghost.id)
                         onDismiss()
@@ -255,7 +257,7 @@ struct GhostActivationSheet: View {
                 } label: {
                     HStack(spacing: 5) {
                         if isActivating { ProgressView().controlSize(.mini).scaleEffect(0.72) }
-                        Text(isActivating ? "探活激活中…" : "激活借道")
+                        Text(isActivating ? L10n.tr("探活激活中…", "Activating…") : L10n.tr("激活借道", "Activate Relay"))
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .padding(.horizontal, 13)
@@ -268,7 +270,7 @@ struct GhostActivationSheet: View {
             }
 
             if case .failed(let reason) = state {
-                Text("激活失败：\(reason)")
+                Text(L10n.tr("激活失败：\(reason)", "Activation failed: \(reason)"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.red)
             }
@@ -280,6 +282,7 @@ struct GhostActivationSheet: View {
 
 /// Docked draft sheet showing exact physical hop-by-hop data path before establishing a reverse SSH relay.
 struct DraftRelaySheet: View {
+    @ObservedObject private var l10n = LocalizationStore.shared
     let consumer: SSHNode
     let provider: SSHNode
     let routePlan: RelayRoutePlan?
@@ -292,7 +295,7 @@ struct DraftRelaySheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
-                Text("让 \(consumer.displayName) 反向 SSH 连入 \(provider.displayName)")
+                Text(L10n.tr("让 \(consumer.displayName) 反向 SSH 连入 \(provider.displayName)", "Connect \(consumer.displayName) → \(provider.displayName) via Reverse SSH"))
                     .font(.system(size: 12.5, weight: .semibold))
 
                 if !provider.isLocal {
@@ -305,7 +308,7 @@ struct DraftRelaySheet: View {
                             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5))
                     }
                     .buttonStyle(.plain)
-                    .help("反转方向")
+                    .help(L10n.tr("反转方向", "Swap direction"))
                 }
 
                 if let plan = routePlan {
@@ -314,7 +317,7 @@ struct DraftRelaySheet: View {
                             .font(.system(size: 9.5))
                         Text(plan.formattedPath)
                             .font(.system(size: 10, design: .monospaced))
-                        Text("· \(plan.hopCount) 跳")
+                        Text(L10n.tr("· \(plan.hopCount) 跳", "· \(plan.hopCount) hop(s)"))
                             .font(.system(size: 9.5, weight: .medium))
                     }
                     .foregroundStyle(plan.isLongPath ? Color.orange : theme.cyanColor)
@@ -326,7 +329,7 @@ struct DraftRelaySheet: View {
 
                 Spacer()
 
-                Text("单密钥只读代理 · 断开即销毁 · 0 残留")
+                Text(L10n.tr("单密钥只读代理 · 断开即销毁 · 0 残留", "Scoped read-only agent · Auto-TTL · Zero trace"))
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -335,7 +338,7 @@ struct DraftRelaySheet: View {
             }
 
             HStack(spacing: 8) {
-                Text("保持")
+                Text(L10n.tr("保持", "TTL"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
 
@@ -356,7 +359,7 @@ struct DraftRelaySheet: View {
                 }
 
                 if provider.isLocal {
-                    Text("需开启本机「远程登录 (SSH)」")
+                    Text(L10n.tr("需开启本机「远程登录 (SSH)」", "Requires macOS Remote Login (SSH)"))
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .padding(.leading, 4)
@@ -365,7 +368,7 @@ struct DraftRelaySheet: View {
                 Spacer()
 
                 Button(action: onCreate) {
-                    Text("建立反向 SSH")
+                    Text(L10n.tr("建立反向 SSH", "Create Relay"))
                         .font(.system(size: 11.5, weight: .semibold))
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
@@ -384,6 +387,7 @@ struct DraftRelaySheet: View {
 /// SSH/SCP/rsync command switcher, physical route display, and one-click end-to-end verification.
 struct ActiveRelayInspectorSheet: View {
     @ObservedObject var controller: RetunnelController
+    @ObservedObject private var l10n = LocalizationStore.shared
     let link: RelayLink
     let nowMono: ContinuousClock.Instant
     let theme: RetunnelTheme
@@ -441,7 +445,7 @@ struct ActiveRelayInspectorSheet: View {
 
                 if link.state == .active {
                     verificationBadge
-                    Text("剩余 \(link.formattedRemaining(at: nowMono))")
+                    Text(L10n.tr("剩余 \(link.formattedRemaining(at: nowMono))", "\(link.formattedRemaining(at: nowMono)) left"))
                         .font(.system(size: 10.5, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -462,7 +466,7 @@ struct ActiveRelayInspectorSheet: View {
                         .foregroundStyle(.red)
                         .lineLimit(1)
                     Spacer()
-                    Button("重试 (\(link.requestedTTL.label))") {
+                    Button(L10n.tr("重试 (\(link.requestedTTL.label))", "Retry (\(link.requestedTTL.label))")) {
                         let nextId = controller.createRelay(
                             consumerId: link.consumerId,
                             providerId: link.providerId,
@@ -472,7 +476,7 @@ struct ActiveRelayInspectorSheet: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    Button("清除") {
+                    Button(L10n.tr("清除", "Dismiss")) {
                         controller.dismissFailed(linkId: link.id)
                         onSelectLink(nil)
                     }
@@ -515,14 +519,14 @@ struct ActiveRelayInspectorSheet: View {
                     Button {
                         controller.openConsumerTerminal(for: link)
                     } label: {
-                        Label("终端打开 \(link.consumerName)", systemImage: "terminal")
+                        Label(L10n.tr("终端打开 \(link.consumerName)", "Open \(link.consumerName)"), systemImage: "terminal")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(theme.doneColor)
                     .controlSize(.small)
 
-                    Button(copiedTag == "\(selectedCommandKind.rawValue)-\(link.id)" ? "已复制 ✓" : "复制") {
+                    Button(copiedTag == "\(selectedCommandKind.rawValue)-\(link.id)" ? L10n.tr("已复制 ✓", "Copied ✓") : L10n.tr("复制", "Copy")) {
                         onCopy(cmd, "\(selectedCommandKind.rawValue)-\(link.id)")
                     }
                     .buttonStyle(.bordered)
@@ -534,12 +538,12 @@ struct ActiveRelayInspectorSheet: View {
                         if case .verifying = link.verificationState {
                             ProgressView().controlSize(.mini).scaleEffect(0.7)
                         } else {
-                            Text("验证")
+                            Text(L10n.tr("验证", "Verify"))
                         }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("在 \(link.consumerName) 上自动执行只读免密握手测试")
+                    .help(L10n.tr("在 \(link.consumerName) 上自动执行只读免密握手测试", "Run non-interactive passwordless handshake check on \(link.consumerName)"))
 
                     Button("+30m") {
                         controller.extend(linkId: link.id, by: 1800)
@@ -547,7 +551,7 @@ struct ActiveRelayInspectorSheet: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("断开", role: .destructive) {
+                    Button(L10n.tr("断开", "Stop"), role: .destructive) {
                         withAnimation(.snappy(duration: 0.18)) {
                             controller.disconnect(linkId: link.id)
                             onSelectLink(nil)
@@ -564,7 +568,7 @@ struct ActiveRelayInspectorSheet: View {
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("取消", role: .destructive) {
+                    Button(L10n.tr("取消", "Cancel"), role: .destructive) {
                         controller.disconnect(linkId: link.id)
                         onSelectLink(nil)
                     }
@@ -585,7 +589,7 @@ struct ActiveRelayInspectorSheet: View {
         case .verifying:
             HStack(spacing: 4) {
                 ProgressView().controlSize(.mini).scaleEffect(0.6)
-                Text("验证中")
+                Text(L10n.tr("验证中", "Verifying"))
                     .font(.system(size: 10))
                     .foregroundStyle(theme.cyanColor)
             }
@@ -593,14 +597,14 @@ struct ActiveRelayInspectorSheet: View {
             .padding(.vertical, 1.5)
             .background(theme.cyanColor.opacity(0.12), in: Capsule())
         case .verified(let ms):
-            Label("已验 \(ms)ms", systemImage: "checkmark.circle.fill")
+            Label(L10n.tr("已验 \(ms)ms", "Verified \(ms)ms"), systemImage: "checkmark.circle.fill")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(theme.doneColor)
                 .padding(.horizontal, 6.5)
                 .padding(.vertical, 1.5)
                 .background(theme.doneColor.opacity(0.12), in: Capsule())
         case .failed(let msg):
-            Label("验证未过", systemImage: "exclamationmark.triangle.fill")
+            Label(L10n.tr("验证未过", "Check Failed"), systemImage: "exclamationmark.triangle.fill")
                 .font(.system(size: 10, weight: .medium))
                 .foregroundStyle(.orange)
                 .padding(.horizontal, 6.5)

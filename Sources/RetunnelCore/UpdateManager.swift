@@ -143,7 +143,7 @@ public final class UpdateManager: ObservableObject {
         }
 
         guard let url = URL(string: "https://api.github.com/repos/\(repoSlug)/releases/latest") else {
-            if userInitiated { state = .error("无效的仓库地址") }
+            if userInitiated { state = .error(L10n.tr("无效的仓库地址", "Invalid repository slug")) }
             return
         }
 
@@ -154,7 +154,7 @@ public final class UpdateManager: ObservableObject {
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse else {
-                if userInitiated { state = .error("网络响应异常") }
+                if userInitiated { state = .error(L10n.tr("网络响应异常", "Unexpected network response")) }
                 return
             }
             if http.statusCode == 404 {
@@ -162,7 +162,7 @@ public final class UpdateManager: ObservableObject {
                 return
             }
             guard (200...299).contains(http.statusCode) else {
-                if userInitiated { setTransientState(.error("GitHub API 返回 HTTP \(http.statusCode)"), autoClearAfter: 5.5) }
+                if userInitiated { setTransientState(.error(L10n.tr("GitHub API 返回 HTTP \(http.statusCode)", "GitHub API returned HTTP \(http.statusCode)")), autoClearAfter: 5.5) }
                 return
             }
 
@@ -174,7 +174,7 @@ public final class UpdateManager: ObservableObject {
 
             guard let latestVer = SemVer(dto.tag_name),
                   let curVer = SemVer(currentVersionString) else {
-                if userInitiated { setTransientState(.error("版本号格式无法解析：\(dto.tag_name)"), autoClearAfter: 5.5) }
+                if userInitiated { setTransientState(.error(L10n.tr("版本号格式无法解析：\(dto.tag_name)", "Unrecognized version tag: \(dto.tag_name)")), autoClearAfter: 5.5) }
                 return
             }
 
@@ -188,7 +188,7 @@ public final class UpdateManager: ObservableObject {
             guard let htmlURL = URL(string: dto.html_url),
                   let asset = Self.pickAsset(from: dto.assets),
                   let assetURL = URL(string: asset.browser_download_url) else {
-                if userInitiated { state = .error("发现 \(dto.tag_name)，但未找到对应架构的安装包") }
+                if userInitiated { state = .error(L10n.tr("发现 \(dto.tag_name)，但未找到对应架构的安装包", "Found \(dto.tag_name), but no matching architecture archive")) }
                 return
             }
 
@@ -208,7 +208,7 @@ public final class UpdateManager: ObservableObject {
             state = .available(info)
         } catch {
             if userInitiated {
-                setTransientState(.error("检查更新失败：\(error.localizedDescription)"), autoClearAfter: 5.5)
+                setTransientState(.error(L10n.tr("检查更新失败：\(error.localizedDescription)", "Update check failed: \(error.localizedDescription)")), autoClearAfter: 5.5)
             }
         }
     }
@@ -221,7 +221,7 @@ public final class UpdateManager: ObservableObject {
 
         guard canSelfReplace else {
             NSWorkspace.shared.open(release.htmlURL)
-            state = .error("当前运行路径不可原地替换，已打开 GitHub Release 页面")
+            state = .error(L10n.tr("当前运行路径不可原地替换，已打开 GitHub Release 页面", "Bundle location is not writable; opened GitHub Release page"))
             return
         }
 
@@ -230,7 +230,7 @@ public final class UpdateManager: ObservableObject {
         do {
             let (zipTmpURL, resp) = try await URLSession.shared.download(from: release.assetURL)
             guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                state = .error("下载更新包失败")
+                state = .error(L10n.tr("下载更新包失败", "Failed to download update archive"))
                 return
             }
 
@@ -249,7 +249,7 @@ public final class UpdateManager: ObservableObject {
                     let actualHash = try Self.sha256Hex(of: stagedZip)
                     guard actualHash.lowercased() == expectedHash.lowercased() else {
                         try? FileManager.default.removeItem(at: stageDir)
-                        state = .error("安装包 SHA-256 校验失败，已中止更新")
+                        state = .error(L10n.tr("安装包 SHA-256 校验失败，已中止更新", "SHA-256 checksum mismatch; update aborted"))
                         return
                     }
                 }
@@ -267,7 +267,7 @@ public final class UpdateManager: ObservableObject {
             ditto.waitUntilExit()
             guard ditto.terminationStatus == 0 else {
                 try? FileManager.default.removeItem(at: stageDir)
-                state = .error("解压更新包失败")
+                state = .error(L10n.tr("解压更新包失败", "Failed to extract update archive"))
                 return
             }
 
@@ -275,7 +275,7 @@ public final class UpdateManager: ObservableObject {
             let newExec = newApp.appendingPathComponent("Contents/MacOS/Retunnel")
             guard FileManager.default.isExecutableFile(atPath: newExec.path) else {
                 try? FileManager.default.removeItem(at: stageDir)
-                state = .error("更新包内未找到有效的 Retunnel.app")
+                state = .error(L10n.tr("更新包内未找到有效的 Retunnel.app", "Valid Retunnel.app not found in archive"))
                 return
             }
 
@@ -316,7 +316,7 @@ public final class UpdateManager: ObservableObject {
 
             NSApp.terminate(nil)
         } catch {
-            state = .error("更新失败：\(error.localizedDescription)")
+            state = .error(L10n.tr("更新失败：\(error.localizedDescription)", "Update failed: \(error.localizedDescription)"))
         }
     }
 
