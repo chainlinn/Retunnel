@@ -16,5 +16,5 @@ jobs:
       - name: Run RetunnelCore tests
         run: ./scripts/test-core.sh
 
-      - name: Build & verify Retunnel.app bundle
-        run: ./scripts/build-app.sh --zip
+      - name: Build & verify Retunnel.app + DMG bundle
+        run: ./scripts/build-app.sh --release

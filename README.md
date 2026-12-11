@@ -11,8 +11,9 @@ Retunnel turns nested one-way SSH topologies (`A → B → C` or cross-branch `A
 - **Built-in Auto-Updates**: Checks [GitHub Releases](https://github.com/chainlinn/Retunnel/releases), verifies `SHA256SUMS.txt`, atomically swaps `Retunnel.app`, and relaunches cleanly.
 
 ## Install
-Download `Retunnel-macos-arm64.zip` from [Releases](https://github.com/chainlinn/Retunnel/releases/latest), unzip, and move `Retunnel.app` into `/Applications` (or run directly).
+Download **`Retunnel-macos-arm64.dmg`** from [Releases](https://github.com/chainlinn/Retunnel/releases/latest), double-click to mount, and drag **Retunnel.app** into **Applications**.
 
+> In-app auto-update uses `Retunnel-macos-arm64.zip` + `SHA256SUMS.txt` published alongside every release.
 > Note: Requests remote loopback bind (`127.0.0.1`); effective bind scope follows the target host's `sshd_config` (`GatewayPorts no` / `clientspecified`).
 
 ## Build from Source
@@ -20,8 +21,8 @@ Download `Retunnel-macos-arm64.zip` from [Releases](https://github.com/chainlinn
 # Run core tests
 ./scripts/test-core.sh
 
-# Build native macOS Retunnel.app (and optional release zip + SHA256SUMS.txt)
-./scripts/build-app.sh --zip
+# Build native macOS Retunnel.app + classic drag-to-Applications .dmg + .zip + SHA256SUMS.txt
+./scripts/build-app.sh --release
 
 # Launch
 open dist/Retunnel.app

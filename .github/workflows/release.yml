@@ -32,23 +32,24 @@ jobs:
       - name: Run RetunnelCore tests
         run: ./scripts/test-core.sh
 
-      - name: Build & package Retunnel.app
+      - name: Build & package Retunnel.app (.dmg + .zip)
         env:
           RETUNNEL_VERSION: ${{ steps.ver.outputs.version }}
           RETUNNEL_GITHUB_REPO: ${{ github.repository }}
-        run: ./scripts/build-app.sh --zip
+        run: ./scripts/build-app.sh --release
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.ver.outputs.tag }}"
+          DMG_FILE="dist/Retunnel-macos-arm64.dmg"
           ZIP_FILE="dist/Retunnel-macos-arm64.zip"
           SUM_FILE="dist/SHA256SUMS.txt"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$ZIP_FILE" "$SUM_FILE" --clobber
+            gh release upload "$TAG" "$DMG_FILE" "$ZIP_FILE" "$SUM_FILE" --clobber
           else
-            gh release create "$TAG" "$ZIP_FILE" "$SUM_FILE" \
+            gh release create "$TAG" "$DMG_FILE" "$ZIP_FILE" "$SUM_FILE" \
               --title "Retunnel $TAG" \
               --generate-notes
           fi
