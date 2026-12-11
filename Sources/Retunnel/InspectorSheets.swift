@@ -125,7 +125,7 @@ struct NodeQuickInspectorSheet: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 } else {
-                    Text("\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)")
+                    Text("\(node.effectiveUser)@\(node.hostName ?? node.alias):\(String(node.port))")
                         .font(.system(size: 10.5, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -317,7 +317,7 @@ struct DraftRelaySheet: View {
                             .font(.system(size: 9.5))
                         Text(plan.formattedPath)
                             .font(.system(size: 10, design: .monospaced))
-                        Text(L10n.tr("· \(plan.hopCount) 跳", "· \(plan.hopCount) hop(s)"))
+                        Text(L10n.tr("· \(plan.hopCount) 跳", plan.hopCount == 1 ? "· 1 hop" : "· \(plan.hopCount) hops"))
                             .font(.system(size: 9.5, weight: .medium))
                     }
                     .foregroundStyle(plan.isLongPath ? Color.orange : theme.cyanColor)
@@ -416,7 +416,7 @@ struct ActiveRelayInspectorSheet: View {
                     .font(.system(size: 12.5, weight: .semibold))
 
                 if let port = link.remotePort, link.state == .active {
-                    Text("127.0.0.1:\(port)")
+                    Text("127.0.0.1:\(String(port))")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(tone)
                         .padding(.horizontal, 7)

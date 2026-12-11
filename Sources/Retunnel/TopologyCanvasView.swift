@@ -364,6 +364,7 @@ struct TopologyCanvasView: View {
                     Text(l10n.isEnglish ? "EN" : "中")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 4)
                         .background(Color.primary.opacity(0.055), in: RoundedRectangle(cornerRadius: 6))
@@ -373,6 +374,7 @@ struct TopologyCanvasView: View {
                         )
                 }
                 .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
                 .help(L10n.tr("Switch to English / 切换英文", "切换简体中文 / Switch to Chinese"))
 
                 if !controller.activeLinks.isEmpty {
@@ -384,12 +386,14 @@ struct TopologyCanvasView: View {
                     } label: {
                         Text(L10n.tr("全部断开", "Stop All"))
                             .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
                             .foregroundStyle(.red)
                             .padding(.horizontal, 8)
                             .padding(.vertical, 4)
                             .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
                     }
                     .buttonStyle(.plain)
+                    .fixedSize(horizontal: true, vertical: false)
                 }
             }
         }
@@ -401,9 +405,10 @@ struct TopologyCanvasView: View {
 
     private var headerStatusText: String {
         let hostCount = max(0, controller.topology.nodes.count - 1)
-        var parts = [L10n.tr("\(hostCount) 台主机", "\(hostCount) hosts")]
+        var parts = [L10n.tr("\(hostCount) 台主机", hostCount == 1 ? "1 host" : "\(hostCount) hosts")]
         if !controller.activeLinks.isEmpty {
-            parts.append(L10n.tr("\(controller.activeLinks.count) 条反向 SSH", "\(controller.activeLinks.count) relays"))
+            let c = controller.activeLinks.count
+            parts.append(L10n.tr("\(c) 条反向 SSH", c == 1 ? "1 relay" : "\(c) relays"))
         }
         if !controller.ghostHosts.isEmpty {
             parts.append(L10n.tr("+\(controller.ghostHosts.count) 可激活", "+\(controller.ghostHosts.count) 1-hop"))
@@ -446,6 +451,7 @@ struct TopologyCanvasView: View {
                 }
                 Text(title)
                     .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
             }
             .foregroundStyle(disabled ? .tertiary : .secondary)
             .padding(.horizontal, 8)
@@ -457,6 +463,7 @@ struct TopologyCanvasView: View {
             )
         }
         .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
         .disabled(disabled)
     }
 
@@ -922,7 +929,7 @@ struct TopologyCanvasView: View {
             HStack(spacing: 5) {
                 Circle().fill(tone).frame(width: 5.5, height: 5.5)
                 if let port = link.remotePort, link.state == .active {
-                    Text(":\(port)")
+                    Text(":\(String(port))")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(.primary)
                     Text(link.formattedRemaining(at: nowMono))
