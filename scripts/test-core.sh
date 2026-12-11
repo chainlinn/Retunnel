@@ -38,6 +38,7 @@ swiftc \
   -Xlinker -rpath -Xlinker "$TEST_BUILD" \
   -o "$TEST_BIN" \
   - <<'SWIFT'
+import Darwin
 import Foundation
 import RetunnelCore
 
@@ -109,7 +110,7 @@ let sockPath = try LocalSocketHelper.makeBridgeSocketPath(linkId: "abcdef1234567
 expect(sockPath.count < 100 && sockPath.hasSuffix(".sock"), "short darwin unix socket path")
 LocalSocketHelper.removeSocket(at: sockPath)
 
-// 5. Relay command only exposed when active + safe shell quoting + failed link hides commands
+// 5. Relay command only exposed when active + NoHostAuthenticationForLocalhost + optional scoped agent socket
 let activeLink = RelayLink(
     consumerId: "cloud-dev",
     consumerName: "cloud-dev",
@@ -118,10 +119,25 @@ let activeLink = RelayLink(
     providerUser: "rufeng",
     requestedTTL: .hour1,
     remotePort: 51234,
+    remoteAgentSocket: "/tmp/rt-a-deadbeef.sock",
+    agentMode: .scopedKey(count: 1),
     expiresAt: Date().addingTimeInterval(1800),
     state: .active
 )
-expect(activeLink.sshCommand == "ssh -p 51234 rufeng@127.0.0.1", "active ssh command")
+expect(
+    activeLink.sshCommand == "SSH_AUTH_SOCK=/tmp/rt-a-deadbeef.sock ssh -o NoHostAuthenticationForLocalhost=yes -p 51234 rufeng@127.0.0.1",
+    "active ssh command with scoped agent: \(activeLink.sshCommand ?? "nil")"
+)
+expect(
+    activeLink.scpCommand == "SSH_AUTH_SOCK=/tmp/rt-a-deadbeef.sock scp -o NoHostAuthenticationForLocalhost=yes -P 51234 rufeng@127.0.0.1:/path/to/file .",
+    "active scp command with scoped agent"
+)
+var fallbackLink = activeLink
+fallbackLink.remoteAgentSocket = nil
+expect(
+    fallbackLink.sshCommand == "ssh -o NoHostAuthenticationForLocalhost=yes -p 51234 rufeng@127.0.0.1",
+    "fallback ssh command without agent"
+)
 var failedLink = activeLink
 failedLink.state = .failed("disconnected")
 expect(failedLink.sshCommand == nil && failedLink.scpCommand == nil, "failed link suppresses copyable commands")
@@ -136,7 +152,134 @@ expect(
     "sha256 extraction"
 )
 
-print("ALL 6 RETUNNEL CORE TESTS PASSED!")
+// 7. ScopedSSHAgentProxy wire encoding, public key blob parsing & live read-only single-key filtering
+let k1 = Data("ssh-ed25519-allowed-key-blob-0001".utf8)
+let k2 = Data("ssh-ed25519-secret-other-key-0002".utf8)
+let encoded = ScopedSSHAgentProxy.encodeIdentitiesAnswer([(k1, Data("work".utf8)), (k2, Data("prod".utf8))])
+let decoded = ScopedSSHAgentProxy.parseIdentitiesAnswer(encoded)
+expect(decoded?.count == 2 && decoded?[0].blob == k1 && decoded?[1].blob == k2, "agent identities round-trip")
+
+let pubText = "ssh-ed25519 \(k1.base64EncodedString()) user@mac\n"
+let parsedBlobs = ScopedSSHAgentProxy.parseOpenSSHPublicKeyBlob(fromText: pubText)
+expect(parsedBlobs == [k1], "openssh pubkey base64 parse")
+
+// Live mock upstream Unix socket agent test
+let mockDir = "/tmp/rt-agent-test-\(getpid())"
+try FileManager.default.createDirectory(atPath: mockDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(atPath: mockDir) }
+let mockUpSock = "\(mockDir)/up.sock"
+let proxySock = "\(mockDir)/proxy.sock"
+
+func runMockUpstream(path: String, ready: DispatchSemaphore) {
+    unlink(path)
+    let lfd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    var addr = sockaddr_un()
+    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let b = Array(path.utf8)
+    withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+        for (i, v) in b.enumerated() { buf[i] = v }
+        buf[b.count] = 0
+    }
+    let brc = withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(lfd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    guard brc == 0 else {
+        fputs("mock bind failed errno=\(errno)\n", stderr)
+        ready.signal()
+        return
+    }
+    _ = Darwin.listen(lfd, 8)
+    ready.signal()
+    for _ in 0..<8 {
+        let cfd = Darwin.accept(lfd, nil, nil)
+        if cfd < 0 { break }
+        while true {
+            var hdr = [UInt8](repeating: 0, count: 4)
+            if Darwin.read(cfd, &hdr, 4) != 4 { break }
+            let len = (Int(hdr[0]) << 24) | (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
+            var body = [UInt8](repeating: 0, count: len)
+            if Darwin.read(cfd, &body, len) != len { break }
+            let reply: Data
+            if body[0] == 11 {
+                reply = ScopedSSHAgentProxy.encodeIdentitiesAnswer([(k1, Data("work".utf8)), (k2, Data("prod".utf8))])
+            } else if body[0] == 13 {
+                reply = Data([14, 0, 0, 0, 4, 0xde, 0xad, 0xbe, 0xef])
+            } else {
+                reply = Data([5])
+            }
+            var rlen = UInt32(reply.count).bigEndian
+            _ = withUnsafeBytes(of: &rlen) { Darwin.write(cfd, $0.baseAddress!, 4) }
+            _ = reply.withUnsafeBytes { Darwin.write(cfd, $0.baseAddress!, reply.count) }
+        }
+        Darwin.close(cfd)
+    }
+    Darwin.close(lfd)
+}
+
+let upReady = DispatchSemaphore(value: 0)
+DispatchQueue.global().async { runMockUpstream(path: mockUpSock, ready: upReady) }
+expect(upReady.wait(timeout: .now() + 2) == .success, "mock upstream started")
+
+let proxy = ScopedSSHAgentProxy(
+    localSocketPath: proxySock,
+    upstreamSocketPath: mockUpSock,
+    allowedKeyBlobs: Set([k1]),
+    mode: .scopedKey(count: 1)
+)
+try proxy.start()
+usleep(80_000)
+
+// 7a. REQUEST_IDENTITIES returns ONLY k1 (k2 hidden!)
+let visibleBlobs = ScopedSSHAgentProxy.queryUpstreamKeyBlobs(socketPath: proxySock)
+expect(visibleBlobs == [k1], "scoped proxy must expose ONLY allowed key k1, got \(visibleBlobs?.count ?? -1)")
+
+// 7b. Helper to send arbitrary frame to proxySock
+func sendAgentFrame(_ payload: Data) -> Data? {
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    defer { Darwin.close(fd) }
+    var addr = sockaddr_un()
+    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let b = Array(proxySock.utf8)
+    withUnsafeMutableBytes(of: &addr.sun_path) { buf in
+        for (i, v) in b.enumerated() { buf[i] = v }
+        buf[b.count] = 0
+    }
+    let rc = withUnsafePointer(to: &addr) { p in
+        p.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
+    }
+    guard rc == 0 else { return nil }
+    var len = UInt32(payload.count).bigEndian
+    _ = withUnsafeBytes(of: &len) { Darwin.write(fd, $0.baseAddress!, 4) }
+    _ = payload.withUnsafeBytes { Darwin.write(fd, $0.baseAddress!, payload.count) }
+    var hdr = [UInt8](repeating: 0, count: 4)
+    guard Darwin.read(fd, &hdr, 4) == 4 else { return nil }
+    let rlen = (Int(hdr[0]) << 24) | (Int(hdr[1]) << 16) | (Int(hdr[2]) << 8) | Int(hdr[3])
+    var body = Data(count: rlen)
+    let got = body.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, rlen) }
+    return got == rlen ? body : nil
+}
+
+func makeSignReq(blob: Data) -> Data {
+    var d = Data([13])
+    var bl = UInt32(blob.count).bigEndian
+    withUnsafeBytes(of: &bl) { d.append(contentsOf: $0) }
+    d.append(blob)
+    var dl = UInt32(4).bigEndian
+    withUnsafeBytes(of: &dl) { d.append(contentsOf: $0) }
+    d.append(contentsOf: [1, 2, 3, 4])
+    d.append(contentsOf: [0, 0, 0, 0])
+    return d
+}
+
+// Allowed key sign succeeds (14), disallowed key sign rejected (5), mutating ADD_IDENTITY (17) rejected (5)!
+expect(sendAgentFrame(makeSignReq(blob: k1))?.first == 14, "allowed key sign succeeds")
+expect(sendAgentFrame(makeSignReq(blob: k2))?.first == 5, "disallowed key sign rejected")
+expect(sendAgentFrame(Data([17, 0, 0, 0, 0]))?.first == 5, "mutating opcode strictly rejected")
+proxy.stop()
+
+print("ALL 7 RETUNNEL CORE TESTS PASSED!")
 SWIFT
 
 "$TEST_BIN"

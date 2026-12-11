@@ -160,17 +160,54 @@ private final class ActiveProcessGroup: @unchecked Sendable {
     let token = UUID()
     private let lock = NSLock()
     private var processes: [Process] = []
-    private var bridgeSocketPath: String?
+    private var localSockets: [String] = []
+    private var agentProxy: ScopedSSHAgentProxy?
+    private var remoteCleanupTarget: (consumerAlias: String, remoteSocketPath: String)?
     private var cancelled = false
 
-    func setBridgeSocket(_ path: String) {
+    func addLocalSocket(_ path: String) {
         lock.lock()
-        bridgeSocketPath = path
+        localSockets.append(path)
         let isAlreadyCancelled = cancelled
         lock.unlock()
         if isAlreadyCancelled {
             LocalSocketHelper.removeSocket(at: path)
         }
+    }
+
+    func setAgentProxy(_ proxy: ScopedSSHAgentProxy, isolatedProcess: Process?, isolatedSocket: String?) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            proxy.stop()
+            if let p = isolatedProcess, p.isRunning { p.terminate() }
+            LocalSocketHelper.removeSocket(at: isolatedSocket)
+            return false
+        }
+        agentProxy = proxy
+        if let p = isolatedProcess {
+            processes.append(p)
+        }
+        if let s = isolatedSocket {
+            localSockets.append(s)
+        }
+        lock.unlock()
+        return true
+    }
+
+    func clearAgentProxy() {
+        lock.lock()
+        let proxy = agentProxy
+        agentProxy = nil
+        remoteCleanupTarget = nil
+        lock.unlock()
+        proxy?.stop()
+    }
+
+    func setRemoteAgentCleanup(consumerAlias: String, remoteSocketPath: String) {
+        lock.lock()
+        remoteCleanupTarget = (consumerAlias, remoteSocketPath)
+        lock.unlock()
     }
 
     /// Atomically checks cancellation before launching so no child can escape teardown.
@@ -189,13 +226,20 @@ private final class ActiveProcessGroup: @unchecked Sendable {
         return cancelled
     }
 
-    func terminateAndWait(graceSeconds: Double = 0.4) {
+    func terminateAndWait(graceSeconds: Double = 0.4, cleanupRemoteSocket: Bool = true) {
         lock.lock()
         cancelled = true
         let list = processes
-        let sock = bridgeSocketPath
-        bridgeSocketPath = nil
+        let socks = localSockets
+        let proxy = agentProxy
+        let remoteCleanup = remoteCleanupTarget
+        localSockets.removeAll()
+        agentProxy = nil
+        remoteCleanupTarget = nil
         lock.unlock()
+
+        // Immediately stop accepting or signing on the agent filter socket
+        proxy?.stop()
 
         for p in list where p.isRunning {
             p.terminate()
@@ -214,11 +258,47 @@ private final class ActiveProcessGroup: @unchecked Sendable {
                 }
             }
         }
-        LocalSocketHelper.removeSocket(at: sock)
+        for s in socks {
+            LocalSocketHelper.removeSocket(at: s)
+        }
 
         lock.lock()
         processes.removeAll()
         lock.unlock()
+
+        // Best-effort cleanup of the inert remote socket file on consumer (never blocks app quit)
+        if cleanupRemoteSocket, let target = remoteCleanup {
+            Self.cleanupRemoteSocketBestEffort(consumerAlias: target.consumerAlias, remoteSocketPath: target.remoteSocketPath)
+        }
+    }
+
+    private static func cleanupRemoteSocketBestEffort(consumerAlias: String, remoteSocketPath: String) {
+        guard !consumerAlias.hasPrefix("-"), remoteSocketPath.hasPrefix("/tmp/rt-a-") else { return }
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=2",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "Tunnel=no",
+            "-o", "ForkAfterAuthentication=no",
+            "--",
+            consumerAlias,
+            "rm -f \(remoteSocketPath)"
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return }
+        let limit = ContinuousClock.now.advanced(by: .seconds(2))
+        while proc.isRunning && ContinuousClock.now < limit {
+            usleep(40_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+        }
     }
 }
 
@@ -488,7 +568,7 @@ public final class RetunnelController: ObservableObject {
         await withTaskGroup(of: Void.self) { tg in
             for g in all {
                 tg.addTask {
-                    g.terminateAndWait(graceSeconds: 0.35)
+                    g.terminateAndWait(graceSeconds: 0.35, cleanupRemoteSocket: false)
                 }
             }
         }
@@ -695,7 +775,7 @@ public final class RetunnelController: ObservableObject {
                 await fail(error.localizedDescription)
                 return
             }
-            group.setBridgeSocket(sockPath)
+            group.addLocalSocket(sockPath)
 
             let leg1 = Process()
             leg1.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -783,79 +863,153 @@ public final class RetunnelController: ObservableObject {
         // Guard cancellation between legs before launching Leg 2
         if group.isCancelled { return }
 
-        // Leg 2: Open ephemeral `-R 127.0.0.1:0:<target>` on consumer
-        let leg2 = Process()
-        leg2.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        leg2.arguments = baseSSHArgs() + [
-            "-R", "127.0.0.1:0:\(forwardTargetSpec)",
-            "--",
-            consumer.alias
-        ]
-        leg2.standardInput = FileHandle.nullDevice
-        leg2.standardOutput = FileHandle.nullDevice
-        let leg2ErrPipe = Pipe()
-        let leg2Collector = StderrCollector()
-        leg2.standardError = leg2ErrPipe
-        leg2ErrPipe.fileHandleForReading.readabilityHandler = { fh in
-            let d = fh.availableData
-            if d.isEmpty {
-                fh.readabilityHandler = nil
-                return
-            }
-            leg2Collector.append(d)
+        // Prepare scoped read-only SSH Agent filter on Mac so consumer can authenticate passwordlessly
+        // without private keys ever leaving this Mac.
+        let shortId = String(linkId.replacingOccurrences(of: "-", with: "").prefix(8))
+        let remoteAgentCandidate = "/tmp/rt-a-\(shortId).sock"
+        var preparedAgent = ScopedAgentResolver.prepare(linkId: linkId, provider: provider)
+        if let prep = preparedAgent {
+            let registered = group.setAgentProxy(
+                prep.proxy,
+                isolatedProcess: prep.isolatedAgentProcess,
+                isolatedSocket: prep.isolatedAgentSocketPath
+            )
+            if !registered { return }
         }
 
-        leg2.terminationHandler = { [weak controller] _ in
-            leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
-            guard !group.isCancelled else { return }
-            let msg = RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "\(consumer.displayName) 反向隧道已断开")
-            Task { @MainActor in
-                guard let controller else { return }
-                guard controller.activeGroups[linkId]?.token == group.token else { return }
-                controller.activeGroups.removeValue(forKey: linkId)
-                controller.stoppingGroups[group.token] = group
-                if let idx = controller.links.firstIndex(where: { $0.id == linkId }), controller.links[idx].state.isLive {
-                    controller.links[idx].state = .failed(msg)
+        // Helper to launch Leg 2 (optionally with reverse Unix socket for scoped agent relay)
+        func startLeg2(withAgentProxy proxy: ScopedSSHAgentProxy?) async -> (proc: Process?, port: Int?, stderr: String, streamLocalRejected: Bool) {
+            let leg2 = Process()
+            leg2.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            var args = baseSSHArgs()
+            if let proxy {
+                args += [
+                    "-o", "StreamLocalBindUnlink=yes",
+                    "-R", "\(remoteAgentCandidate):\(proxy.localSocketPath)"
+                ]
+            }
+            args += [
+                "-R", "127.0.0.1:0:\(forwardTargetSpec)",
+                "--",
+                consumer.alias
+            ]
+            leg2.arguments = args
+            leg2.standardInput = FileHandle.nullDevice
+            leg2.standardOutput = FileHandle.nullDevice
+            let leg2ErrPipe = Pipe()
+            let leg2Collector = StderrCollector()
+            leg2.standardError = leg2ErrPipe
+            leg2ErrPipe.fileHandleForReading.readabilityHandler = { fh in
+                let d = fh.availableData
+                if d.isEmpty {
+                    fh.readabilityHandler = nil
+                    return
                 }
-                controller.syncTimerState()
-                Task.detached(priority: .userInitiated) { [weak controller] in
-                    group.terminateAndWait()
-                    await MainActor.run { [weak controller] in
-                        _ = controller?.stoppingGroups.removeValue(forKey: group.token)
+                leg2Collector.append(d)
+            }
+
+            leg2.terminationHandler = { [weak controller] _ in
+                leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
+                guard !group.isCancelled else { return }
+                let snap = leg2Collector.snapshot()
+                // Ignore early exit if this leg2 failed solely due to StreamLocal rejection (we will retry without agent)
+                let low = snap.lowercased()
+                if proxy != nil && (low.contains(remoteAgentCandidate.lowercased()) || low.contains("listen path") || low.contains("streamlocal")) {
+                    return
+                }
+                let msg = RelayErrorClassifier.classify(stderr: snap, fallback: "\(consumer.displayName) 反向隧道已断开")
+                Task { @MainActor in
+                    guard let controller else { return }
+                    guard controller.activeGroups[linkId]?.token == group.token else { return }
+                    // Only fail if this link is already active (setup-phase exits are handled inline below)
+                    guard let idx = controller.links.firstIndex(where: { $0.id == linkId }),
+                          controller.links[idx].state == .active else { return }
+                    controller.activeGroups.removeValue(forKey: linkId)
+                    controller.stoppingGroups[group.token] = group
+                    controller.links[idx].state = .failed(msg)
+                    controller.syncTimerState()
+                    Task.detached(priority: .userInitiated) { [weak controller] in
+                        group.terminateAndWait()
+                        await MainActor.run { [weak controller] in
+                            _ = controller?.stoppingGroups.removeValue(forKey: group.token)
+                        }
                     }
                 }
             }
+
+            do {
+                let launched = try group.launchAndRegister(leg2)
+                guard launched else {
+                    leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
+                    return (nil, nil, "", false)
+                }
+            } catch {
+                leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
+                return (nil, nil, "无法启动到 \(consumer.displayName) 的 SSH：\(error.localizedDescription)", false)
+            }
+
+            let leg2Deadline = ContinuousClock.now.advanced(by: .seconds(12))
+            while ContinuousClock.now < leg2Deadline {
+                if group.isCancelled { return (nil, nil, "", false) }
+                let snap = leg2Collector.snapshot()
+                if !leg2.isRunning {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    let finalSnap = leg2Collector.snapshot()
+                    let low = finalSnap.lowercased()
+                    let rejected = proxy != nil && (
+                        low.contains(remoteAgentCandidate.lowercased()) ||
+                        low.contains("listen path") ||
+                        low.contains("streamlocal")
+                    )
+                    return (nil, nil, finalSnap, rejected)
+                }
+                if let p = RelayErrorClassifier.parseAllocatedRemotePort(from: snap, expectedTarget: expectedTargetHint) {
+                    // Brief settle check so ExitOnForwardFailure on the second -R has a moment to surface
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    if !leg2.isRunning {
+                        let finalSnap = leg2Collector.snapshot()
+                        let low = finalSnap.lowercased()
+                        let rejected = proxy != nil && (
+                            low.contains(remoteAgentCandidate.lowercased()) ||
+                            low.contains("listen path") ||
+                            low.contains("streamlocal")
+                        )
+                        return (nil, nil, finalSnap, rejected)
+                    }
+                    return (leg2, p, snap, false)
+                }
+                try? await Task.sleep(nanoseconds: 90_000_000)
+            }
+
+            if leg2.isRunning { leg2.terminate() }
+            return (nil, nil, leg2Collector.snapshot(), false)
         }
 
-        do {
-            let launched = try group.launchAndRegister(leg2)
-            guard launched else { return }
-        } catch {
-            await fail("无法启动到 \(consumer.displayName) 的 SSH：\(error.localizedDescription)")
+        var attempt = await startLeg2(withAgentProxy: preparedAgent?.proxy)
+        var finalRemoteAgentSocket: String? = preparedAgent != nil ? remoteAgentCandidate : nil
+        var finalAgentMode: AgentRelayMode = preparedAgent?.proxy.mode ?? .unavailable(reason: "本机未发现可用 SSH 密钥或 Agent")
+
+        if attempt.streamLocalRejected && !group.isCancelled {
+            group.clearAgentProxy()
+            preparedAgent = nil
+            finalRemoteAgentSocket = nil
+            finalAgentMode = .unavailable(reason: "远端 sshd 禁用了 StreamLocal 转发")
+            attempt = await startLeg2(withAgentProxy: nil)
+        }
+
+        guard let leg2 = attempt.proc, let remotePort = attempt.port, leg2.isRunning, !group.isCancelled else {
+            if !group.isCancelled {
+                await fail(RelayErrorClassifier.classify(stderr: attempt.stderr, fallback: "在 \(consumer.displayName) 开启反向端口失败"))
+            }
             return
         }
 
-        // Wait up to 12s (monotonic) for OpenSSH to confirm allocated remote port for our exact target
-        let leg2Deadline = ContinuousClock.now.advanced(by: .seconds(12))
-        var allocatedPort: Int?
-        while ContinuousClock.now < leg2Deadline {
-            if group.isCancelled { return }
-            if !leg2.isRunning {
-                try? await Task.sleep(nanoseconds: 40_000_000)
-                await fail(RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "在 \(consumer.displayName) 开启反向端口失败"))
-                return
-            }
-            if let p = RelayErrorClassifier.parseAllocatedRemotePort(from: leg2Collector.snapshot(), expectedTarget: expectedTargetHint) {
-                allocatedPort = p
-                break
-            }
-            try? await Task.sleep(nanoseconds: 90_000_000)
+        if let remoteSock = finalRemoteAgentSocket {
+            group.setRemoteAgentCleanup(consumerAlias: consumer.alias, remoteSocketPath: remoteSock)
         }
 
-        guard let remotePort = allocatedPort, leg2.isRunning, !group.isCancelled else {
-            await fail(RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "等待 \(consumer.displayName) 分配反向端口超时"))
-            return
-        }
+        let resolvedRemoteAgentSocket = finalRemoteAgentSocket
+        let resolvedAgentMode = finalAgentMode
 
         await MainActor.run { [weak controller] in
             guard let controller else { return }
@@ -868,6 +1022,8 @@ public final class RetunnelController: ObservableObject {
                 return
             }
             controller.links[idx].remotePort = remotePort
+            controller.links[idx].remoteAgentSocket = resolvedRemoteAgentSocket
+            controller.links[idx].agentMode = resolvedAgentMode
             controller.links[idx].state = .active
             controller.syncTimerState()
             if let cmd = controller.links[idx].sshCommand {

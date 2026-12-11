@@ -6,7 +6,19 @@ import RetunnelCore
 @MainActor
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
     weak var controller: RetunnelController?
+    var onOpenTopologyWindow: (() -> Void)?
     private var isShuttingDown = false
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            onOpenTopologyWindow?()
+        }
+        return true
+    }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let controller, !isShuttingDown else { return .terminateNow }
@@ -51,6 +63,19 @@ struct RetunnelApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
+        // Declaring the main topology window first opens the radial canvas cleanly when launched from /Applications,
+        // while closing it keeps Retunnel silently alive in the menu bar.
+        Window("Retunnel", id: "topology") {
+            TopologyCanvasView(controller: controller, updater: updater)
+                .frame(minWidth: 820, minHeight: 560)
+                .onAppear {
+                    bindLifecycleIfNeeded()
+                }
+        }
+        .defaultSize(width: 980, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentMinSize)
+
         MenuBarExtra {
             MenuBarPopoverView(controller: controller, updater: updater) {
                 openTopologyWindow()
@@ -65,16 +90,6 @@ struct RetunnelApp: App {
                 }
         }
         .menuBarExtraStyle(.window)
-
-        Window("Retunnel · SSH 反向借道拓扑", id: "topology") {
-            TopologyCanvasView(controller: controller, updater: updater)
-                .frame(minWidth: 780, minHeight: 520)
-                .onAppear {
-                    bindLifecycleIfNeeded()
-                }
-        }
-        .defaultSize(width: 960, height: 620)
-        .windowToolbarStyle(.unifiedCompact(showsTitle: false))
     }
 
     @ViewBuilder
@@ -84,12 +99,17 @@ struct RetunnelApp: App {
             if let summary = controller.menuBarSummary {
                 Text("\(summary.count) · \(summary.shortestText)")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(summary.isLow ? Color.orange : Color.primary)
             }
         }
     }
 
     private func bindLifecycleIfNeeded() {
+        appDelegate.onOpenTopologyWindow = { [openWindow] in
+            NSApp.activate(ignoringOtherApps: true)
+            openWindow(id: "topology")
+        }
         if appDelegate.controller == nil {
             appDelegate.controller = controller
             clipboardWatcher.attach(to: controller)

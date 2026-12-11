@@ -12,21 +12,29 @@ struct TopologyCanvasView: View {
     @ObservedObject var controller: RetunnelController
     @ObservedObject var updater: UpdateManager
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var positions: [String: CGPoint] = [:]
+    @State private var depths: [String: Int] = [:]
     @State private var pinnedNodeIds = Set<String>()
     @State private var nodeDragOrigins: [String: CGPoint] = [:]
-    @State private var canvasSize: CGSize = CGSize(width: 920, height: 560)
+    @State private var canvasSize: CGSize = CGSize(width: 980, height: 640)
+
     @State private var selectedSourceId: String?
     @State private var draggingFromId: String?
     @State private var dragPoint: CGPoint?
     @State private var hoveredNodeId: String?
+    @State private var hoverCardId: String?
     @State private var pendingDraft: PendingDraft?
     @State private var selectedLinkId: String?
     @State private var copiedTag: String?
 
-    private let nodeWidth: CGFloat = 158
-    private let nodeHeight: CGFloat = 56
+    private let hubSize: CGFloat = 78
+    private let nodeWidth: CGFloat = 150
+    private let nodeHeight: CGFloat = 50
+
+    private var emerald: Color { Color(red: 0.14, green: 0.78, blue: 0.56) }
+    private var cyanAccent: Color { Color(red: 0.16, green: 0.68, blue: 0.94) }
 
     var body: some View {
         let _ = controller.displayTick
@@ -36,80 +44,97 @@ struct TopologyCanvasView: View {
             return false
         }
 
-        VStack(spacing: 0) {
-            topToolbar
-            Divider()
-            GeometryReader { geo in
-                ZStack {
-                    dotGridBackground
-                        .contentShape(Rectangle())
-                        .onTapGesture {
+        GeometryReader { geo in
+            let center = canvasCenter(for: geo.size)
+            let radii = orbitalRadii(for: geo.size)
+            let hasOuterRing = depths.values.contains { $0 >= 2 }
+
+            ZStack {
+                // Full-bleed Apple spatial backdrop + subtle concentric radar orbits
+                spatialBackdrop(center: center, radii: radii, hasOuterRing: hasOuterRing)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        withAnimation(.snappy(duration: 0.22)) {
                             clearTransientSelection()
                         }
-
-                    // Layer 1: Existing forward SSH config edges
-                    staticEdgesLayer
-
-                    // Layer 2: Active & failed static reverse arcs (zero idle CPU!)
-                    staticReverseArcsLayer(nowMono: nowMono)
-
-                    // Layer 2b: Lightweight animated pulse ONLY while a relay is connecting
-                    if hasConnecting && !reduceMotion {
-                        connectingArcsLayer
                     }
 
-                    // Layer 3: Live elastic drag line while connecting two nodes
-                    if let fromId = draggingFromId, let start = positions[fromId], let end = dragPoint {
-                        liveDragArc(from: start, to: end)
-                    }
+                // Layer 1: Quiet forward SSH reachability curves radiating from center
+                staticEdgesLayer
 
-                    // Layer 4: Draggable & connectable machine nodes
-                    ForEach(controller.topology.nodes) { node in
-                        if let pos = positions[node.id] {
-                            nodeCard(node: node, pos: pos)
+                // Layer 2: Luminous static reverse tunnel arcs with crisp arrowheads
+                staticReverseArcsLayer(nowMono: nowMono)
+
+                // Layer 2b: Lightweight animated pulse ONLY while a relay is handshaking
+                if hasConnecting && !reduceMotion {
+                    connectingArcsLayer
+                }
+
+                // Layer 3: Live elastic drag-to-connect arc
+                if let fromId = draggingFromId, let start = positions[fromId], let end = dragPoint {
+                    liveDragArc(from: start, to: end, isOverTarget: hoveredNodeId != nil)
+                }
+
+                // Layer 4: Radial nodes (Central Mac Hub + Orbiting Satellite Glass Pills)
+                ForEach(controller.topology.nodes) { node in
+                    if let pos = positions[node.id] {
+                        if node.isLocal {
+                            centerHubNode(node: node, pos: pos)
+                        } else {
+                            satelliteNodeCard(node: node, pos: pos)
                         }
                     }
+                }
 
-                    // Layer 5: Floating active-arc pills (clickable to inspect)
-                    ForEach(controller.links) { link in
-                        if let from = positions[link.consumerId], let to = positions[link.providerId] {
-                            let mid = arcMidpoint(from: from, to: to, lift: Self.arcLift)
-                            arcPill(link: link, nowMono: nowMono)
-                                .position(mid)
-                        }
+                // Layer 5: Floating midpoint tunnel pills (clickable to inspect)
+                ForEach(controller.links) { link in
+                    if let from = positions[link.consumerId], let to = positions[link.providerId] {
+                        let mid = arcMidpoint(from: from, to: to, lift: Self.arcLift)
+                        arcPill(link: link, nowMono: nowMono)
+                            .position(mid)
                     }
+                }
 
-                    // Bottom floating glass inspector / creation card
-                    VStack {
-                        Spacer()
-                        bottomOverlay(nowMono: nowMono)
-                            .padding(.bottom, 16)
-                            .padding(.horizontal, 20)
-                    }
-                }
-                .coordinateSpace(name: "canvas")
-                .onExitCommand {
-                    clearTransientSelection()
-                }
-                .onAppear {
-                    canvasSize = geo.size
-                    recomputeLayout(in: geo.size, force: positions.isEmpty)
-                }
-                .onChange(of: geo.size) { _, newSize in
-                    canvasSize = newSize
-                    if positions.isEmpty {
-                        recomputeLayout(in: newSize, force: true)
-                    } else {
-                        clampPositions(to: newSize)
-                    }
-                }
-                .onChange(of: controller.topology) { _, _ in
-                    clearTransientSelection()
-                    recomputeLayout(in: canvasSize, force: false)
+                // Layer 6: Floating Apple Liquid-Glass HUD Chrome (Top Bar + Bottom Dock)
+                VStack(spacing: 0) {
+                    floatingTopHUD
+                        .padding(.top, 12)
+                        .padding(.leading, 78) // Clear macOS traffic lights cleanly
+                        .padding(.trailing, 16)
+
+                    Spacer()
+
+                    bottomFloatingDock(nowMono: nowMono)
+                        .padding(.bottom, 18)
+                        .padding(.horizontal, 22)
                 }
             }
+            .coordinateSpace(name: "canvas")
+            .onExitCommand {
+                withAnimation(.snappy(duration: 0.2)) {
+                    clearTransientSelection()
+                }
+            }
+            .onAppear {
+                canvasSize = geo.size
+                recomputeRadialLayout(in: geo.size, force: positions.isEmpty)
+            }
+            .onChange(of: geo.size) { _, newSize in
+                canvasSize = newSize
+                if pinnedNodeIds.isEmpty {
+                    recomputeRadialLayout(in: newSize, force: true)
+                } else {
+                    // Keep central hub anchored and clamp pinned nodes cleanly
+                    positions[SSHNode.localNodeID] = canvasCenter(for: newSize)
+                    clampPositions(to: newSize)
+                }
+            }
+            .onChange(of: controller.topology) { _, _ in
+                clearTransientSelection()
+                recomputeRadialLayout(in: canvasSize, force: true)
+            }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .ignoresSafeArea(.container, edges: .top)
     }
 
     private func clearTransientSelection() {
@@ -121,134 +146,272 @@ struct TopologyCanvasView: View {
         hoveredNodeId = nil
     }
 
-    // MARK: - Top Toolbar
+    // MARK: - Spatial Apple Backdrop & Concentric Orbits
 
-    private var topToolbar: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(.tint)
-                Text("Retunnel")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text("· 纯 SSH 反向借道")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+    private func spatialBackdrop(center: CGPoint, radii: (r1: CGSize, r2: CGSize), hasOuterRing: Bool) -> some View {
+        ZStack {
+            // Subtle adaptive depth canvas
+            if colorScheme == .dark {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.085, green: 0.095, blue: 0.118),
+                        Color(red: 0.062, green: 0.070, blue: 0.088)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            } else {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.962, green: 0.969, blue: 0.980),
+                        Color(red: 0.930, green: 0.941, blue: 0.960)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
             }
 
+            // Whisper-soft radial center luminescence behind This Mac
+            RadialGradient(
+                colors: [
+                    (controller.activeLinks.isEmpty ? cyanAccent : emerald).opacity(colorScheme == .dark ? 0.14 : 0.09),
+                    Color.clear
+                ],
+                center: UnitPoint(
+                    x: max(0.01, min(0.99, center.x / max(1, canvasSize.width))),
+                    y: max(0.01, min(0.99, center.y / max(1, canvasSize.height)))
+                ),
+                startRadius: 10,
+                endRadius: max(radii.r1.width, radii.r1.height) * 1.15
+            )
+
+            // Batched dot matrix + precision concentric orbital rings (zero per-frame overhead)
+            Canvas { ctx, size in
+                let step: CGFloat = 28
+                var dots = Path()
+                var y: CGFloat = 14
+                while y < size.height {
+                    var x: CGFloat = 14
+                    while x < size.width {
+                        dots.addEllipse(in: CGRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6))
+                        x += step
+                    }
+                    y += step
+                }
+                ctx.fill(dots, with: .color(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.055)))
+
+                // Ring 1 (Direct SSH hosts orbit)
+                let ring1Rect = CGRect(
+                    x: center.x - radii.r1.width,
+                    y: center.y - radii.r1.height,
+                    width: radii.r1.width * 2,
+                    height: radii.r1.height * 2
+                )
+                ctx.stroke(
+                    Path(ellipseIn: ring1Rect),
+                    with: .color(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.075)),
+                    style: StrokeStyle(lineWidth: 1, dash: [4, 6])
+                )
+
+                // Ring 2 (ProxyJump downstream orbit)
+                if hasOuterRing {
+                    let ring2Rect = CGRect(
+                        x: center.x - radii.r2.width,
+                        y: center.y - radii.r2.height,
+                        width: radii.r2.width * 2,
+                        height: radii.r2.height * 2
+                    )
+                    ctx.stroke(
+                        Path(ellipseIn: ring2Rect),
+                        with: .color(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.055)),
+                        style: StrokeStyle(lineWidth: 1, dash: [3, 8])
+                    )
+                }
+            }
+        }
+    }
+
+    // MARK: - Floating Apple Top HUD
+
+    private var floatingTopHUD: some View {
+        HStack(spacing: 10) {
+            // Left identity & status glass capsule
+            HStack(spacing: 8) {
+                Image(systemName: "point.3.connected.trianglepath.dotted")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(
+                        LinearGradient(colors: [emerald, cyanAccent], startPoint: .topLeading, endPoint: .bottomTrailing)
+                    )
+
+                Text("Retunnel")
+                    .font(.system(size: 13, weight: .semibold, design: .rounded))
+
+                Divider()
+                    .frame(height: 12)
+                    .opacity(0.45)
+
+                Text("\(max(0, controller.topology.nodes.count - 1)) 台主机")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                if !controller.activeLinks.isEmpty {
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(emerald)
+                            .frame(width: 6, height: 6)
+                        Text("\(controller.activeLinks.count) 条生效")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(emerald)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(emerald.opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6.5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09), lineWidth: 0.8)
+            )
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
+
             Spacer()
 
-            Text(toolbarHint)
-                .font(.system(size: 11.5))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            // Right floating action capsules
+            HStack(spacing: 6) {
+                if let rel = updater.state.availableRelease {
+                    Button {
+                        Task {
+                            await updater.downloadAndInstall(release: rel) {
+                                await controller.shutdownAllForQuit()
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 11.5))
+                            Text("升级 v\(rel.version)")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5.5)
+                        .background(Color.accentColor, in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                }
 
-            Spacer()
+                HStack(spacing: 2) {
+                    hudIconButton(
+                        title: controller.isProbing ? "探测中" : "测连通",
+                        systemImage: "waveform.path.ecg",
+                        isSpinning: controller.isProbing,
+                        disabled: controller.isProbing
+                    ) {
+                        controller.probeAllNodes()
+                    }
 
-            if let rel = updater.state.availableRelease {
-                Button {
-                    Task {
-                        await updater.downloadAndInstall(release: rel) {
-                            await controller.shutdownAllForQuit()
+                    Divider().frame(height: 13).opacity(0.35)
+
+                    hudIconButton(title: "刷新", systemImage: "arrow.clockwise") {
+                        pinnedNodeIds.removeAll()
+                        controller.reloadConfig()
+                        withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
+                            recomputeRadialLayout(in: canvasSize, force: true)
                         }
                     }
-                } label: {
-                    Label("升级 v\(rel.version)", systemImage: "arrow.down.circle.fill")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-            }
 
-            Button {
-                controller.probeAllNodes()
-            } label: {
-                if controller.isProbing {
-                    HStack(spacing: 5) {
-                        ProgressView().controlSize(.mini)
-                        Text("探测中…").font(.system(size: 11.5))
+                    if !pinnedNodeIds.isEmpty {
+                        Divider().frame(height: 13).opacity(0.35)
+                        hudIconButton(title: "归位", systemImage: "scope") {
+                            pinnedNodeIds.removeAll()
+                            withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
+                                recomputeRadialLayout(in: canvasSize, force: true)
+                            }
+                        }
                     }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.09), lineWidth: 0.8)
+                )
+                .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.25 : 0.06), radius: 10, y: 3)
+
+                if !controller.activeLinks.isEmpty {
+                    Button {
+                        withAnimation(.snappy(duration: 0.2)) {
+                            controller.killAll()
+                            selectedLinkId = nil
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "bolt.slash.fill")
+                                .font(.system(size: 11))
+                            Text("全部断开")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(Color.red.opacity(0.88), in: Capsule())
+                        .foregroundStyle(.white)
+                    }
+                    .buttonStyle(.plain)
+                    .shadow(color: Color.red.opacity(0.24), radius: 8, y: 3)
+                }
+            }
+        }
+    }
+
+    private func hudIconButton(
+        title: String,
+        systemImage: String,
+        isSpinning: Bool = false,
+        disabled: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if isSpinning {
+                    ProgressView().controlSize(.mini).scaleEffect(0.72)
                 } else {
-                    Label("测连通", systemImage: "waveform.path.ecg")
-                        .font(.system(size: 11.5))
+                    Image(systemName: systemImage)
+                        .font(.system(size: 11, weight: .medium))
                 }
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
             }
-            .disabled(controller.isProbing)
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            Button {
-                pinnedNodeIds.removeAll()
-                controller.reloadConfig()
-                recomputeLayout(in: canvasSize, force: true)
-            } label: {
-                Label("刷新配置", systemImage: "arrow.clockwise")
-                    .font(.system(size: 11.5))
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-
-            if !controller.activeLinks.isEmpty {
-                Button(role: .destructive) {
-                    controller.killAll()
-                    selectedLinkId = nil
-                } label: {
-                    Label("全部断开 (\(controller.activeLinks.count))", systemImage: "bolt.slash.fill")
-                        .font(.system(size: 11.5, weight: .medium))
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.small)
-            }
+            .foregroundStyle(disabled ? .tertiary : .primary)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .contentShape(Capsule())
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .buttonStyle(.plain)
+        .disabled(disabled)
     }
 
-    private var toolbarHint: String {
-        if let srcId = selectedSourceId, let src = controller.topology.node(id: srcId) {
-            return "已选「\(src.displayName)」— 再点目标节点建立反向 SSH（Esc 或点空白取消）"
-        }
-        if controller.topology.nodes.count <= 1 {
-            return "未在 ~/.ssh/config 发现远程 Host，配置后点击「刷新配置」"
-        }
-        return "从节点右侧圆点拖线，或依次点选两台节点建立临时反向 SSH"
-    }
-
-    // MARK: - Canvas Layers
-
-    private var dotGridBackground: some View {
-        Canvas { ctx, size in
-            let step: CGFloat = 24
-            var dots = Path()
-            var y: CGFloat = 12
-            while y < size.height {
-                var x: CGFloat = 12
-                while x < size.width {
-                    dots.addEllipse(in: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8))
-                    x += step
-                }
-                y += step
-            }
-            ctx.fill(dots, with: .color(Color.primary.opacity(0.085)))
-        }
-    }
+    // MARK: - Radial Edges & Reverse Tunnel Arcs
 
     private var staticEdgesLayer: some View {
         Canvas { ctx, _ in
+            let lineColor = Color.primary.opacity(colorScheme == .dark ? 0.15 : 0.13)
             for edge in controller.topology.staticEdges {
                 guard let from = positions[edge.from], let to = positions[edge.to] else { continue }
+                let trimmedFrom = trimPoint(from: from, toward: to, nodeId: edge.from)
+                let trimmedTo = trimPoint(from: to, toward: from, nodeId: edge.to)
                 var path = Path()
-                path.move(to: from)
-                let dx = max(48, abs(to.x - from.x) * 0.42)
-                let c1 = CGPoint(x: from.x + (to.x >= from.x ? dx : -dx), y: from.y)
-                let c2 = CGPoint(x: to.x - (to.x >= from.x ? dx : -dx), y: to.y)
-                path.addCurve(to: to, control1: c1, control2: c2)
+                path.move(to: trimmedFrom)
+                // Gentle radial curve
+                let mid = CGPoint(x: (trimmedFrom.x + trimmedTo.x) / 2, y: (trimmedFrom.y + trimmedTo.y) / 2)
+                path.addQuadCurve(to: trimmedTo, control: mid)
                 ctx.stroke(
                     path,
-                    with: .color(Color.primary.opacity(0.16)),
-                    style: StrokeStyle(lineWidth: 1.4, lineCap: .round)
+                    with: .color(lineColor),
+                    style: StrokeStyle(lineWidth: 1.25, lineCap: .round)
                 )
             }
         }
@@ -259,194 +422,374 @@ struct TopologyCanvasView: View {
         Canvas { ctx, _ in
             for link in controller.links {
                 if case .connecting = link.state, !reduceMotion { continue }
-                guard let from = positions[link.consumerId], let to = positions[link.providerId] else { continue }
-                let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
+                guard let rawFrom = positions[link.consumerId], let rawTo = positions[link.providerId] else { continue }
+                let ctrl = arcControlPoint(from: rawFrom, to: rawTo, lift: Self.arcLift)
+                let start = trimPoint(from: rawFrom, toward: ctrl, nodeId: link.consumerId)
+                let end = trimPoint(from: rawTo, toward: ctrl, nodeId: link.providerId, extraGap: 7)
+
+                var path = Path()
+                path.move(to: start)
+                path.addQuadCurve(to: end, control: ctrl)
+
                 let isSelected = selectedLinkId == link.id
                 let low = link.isLowTTL(at: nowMono)
-                let strokeColor: Color
+                let primaryColor: Color
+                let endColor: Color
                 switch link.state {
-                case .active: strokeColor = low ? .orange : .green
-                case .connecting: strokeColor = .blue
-                case .failed: strokeColor = .red
-                case .stopping: strokeColor = .gray
+                case .active:
+                    primaryColor = low ? .orange : emerald
+                    endColor = low ? Color(red: 1.0, green: 0.45, blue: 0.15) : cyanAccent
+                case .connecting:
+                    primaryColor = cyanAccent
+                    endColor = .blue
+                case .failed:
+                    primaryColor = .red
+                    endColor = .red
+                case .stopping:
+                    primaryColor = .gray
+                    endColor = .gray
                 }
 
+                // Ambient glow halo for active relays
                 if link.state == .active {
                     ctx.stroke(
                         path,
-                        with: .color(strokeColor.opacity(isSelected ? 0.28 : 0.16)),
-                        style: StrokeStyle(lineWidth: isSelected ? 7.5 : 5.5, lineCap: .round)
+                        with: .color(primaryColor.opacity(isSelected ? 0.30 : 0.16)),
+                        style: StrokeStyle(lineWidth: isSelected ? 9 : 6, lineCap: .round)
                     )
                 }
 
+                let shading: GraphicsContext.Shading = .linearGradient(
+                    Gradient(colors: [primaryColor.opacity(isSelected ? 1.0 : 0.92), endColor.opacity(isSelected ? 1.0 : 0.92)]),
+                    startPoint: start,
+                    endPoint: end
+                )
                 let style: StrokeStyle = link.state == .active
-                    ? StrokeStyle(lineWidth: isSelected ? 2.6 : 2.1, lineCap: .round)
-                    : StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [5, 5])
-                ctx.stroke(path, with: .color(strokeColor.opacity(isSelected ? 1.0 : 0.88)), style: style)
+                    ? StrokeStyle(lineWidth: isSelected ? 2.8 : 2.2, lineCap: .round)
+                    : StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [6, 5])
+                ctx.stroke(path, with: shading, style: style)
+
+                // Crisp filled arrowhead pointing into the provider node
+                let arrow = arrowheadPath(tip: end, control: ctrl, length: isSelected ? 10 : 8.5, halfWidth: isSelected ? 5.2 : 4.4)
+                ctx.fill(arrow, with: .color(endColor.opacity(isSelected ? 1.0 : 0.94)))
             }
         }
         .allowsHitTesting(false)
     }
 
     private var connectingArcsLayer: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
-            let phase = -CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 10.0) * 28.0)
+        TimelineView(.animation(minimumInterval: 1.0 / 24.0)) { timeline in
+            let phase = -CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 10.0) * 32.0)
             Canvas { ctx, _ in
                 for link in controller.links {
                     guard case .connecting = link.state else { continue }
-                    guard let from = positions[link.consumerId], let to = positions[link.providerId] else { continue }
-                    let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
+                    guard let rawFrom = positions[link.consumerId], let rawTo = positions[link.providerId] else { continue }
+                    let ctrl = arcControlPoint(from: rawFrom, to: rawTo, lift: Self.arcLift)
+                    let start = trimPoint(from: rawFrom, toward: ctrl, nodeId: link.consumerId)
+                    let end = trimPoint(from: rawTo, toward: ctrl, nodeId: link.providerId, extraGap: 7)
+                    var path = Path()
+                    path.move(to: start)
+                    path.addQuadCurve(to: end, control: ctrl)
                     ctx.stroke(
                         path,
-                        with: .color(Color.blue.opacity(0.88)),
-                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [6, 5], dashPhase: phase)
+                        with: .color(cyanAccent.opacity(0.92)),
+                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [7, 5], dashPhase: phase)
                     )
+                    ctx.fill(arrowheadPath(tip: end, control: ctrl, length: 8.5, halfWidth: 4.4), with: .color(cyanAccent))
                 }
             }
         }
         .allowsHitTesting(false)
     }
 
-    private func liveDragArc(from: CGPoint, to: CGPoint) -> some View {
+    private func liveDragArc(from rawFrom: CGPoint, to rawTo: CGPoint, isOverTarget: Bool) -> some View {
         Canvas { ctx, _ in
-            let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
+            let ctrl = arcControlPoint(from: rawFrom, to: rawTo, lift: 36)
+            let start = trimPoint(from: rawFrom, toward: ctrl, nodeId: draggingFromId ?? "")
+            var path = Path()
+            path.move(to: start)
+            path.addQuadCurve(to: rawTo, control: ctrl)
+
+            let color = isOverTarget ? emerald : cyanAccent
             ctx.stroke(
                 path,
-                with: .color(Color.accentColor.opacity(0.85)),
-                style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [6, 5])
+                with: .color(color.opacity(0.22)),
+                style: StrokeStyle(lineWidth: 7, lineCap: .round)
             )
+            ctx.stroke(
+                path,
+                with: .linearGradient(Gradient(colors: [emerald, color]), startPoint: start, endPoint: rawTo),
+                style: StrokeStyle(lineWidth: 2.4, lineCap: .round, dash: [7, 5])
+            )
+            ctx.fill(arrowheadPath(tip: rawTo, control: ctrl, length: 9.5, halfWidth: 5), with: .color(color))
         }
         .allowsHitTesting(false)
     }
 
-    // MARK: - Nodes & Arc Pills
+    // MARK: - Central Mac Hub Medallion
 
     @ViewBuilder
-    private func nodeCard(node: SSHNode, pos: CGPoint) -> some View {
+    private func centerHubNode(node: SSHNode, pos: CGPoint) -> some View {
         let isSelected = selectedSourceId == node.id
         let isDropTarget = draggingFromId != nil && draggingFromId != node.id && hoveredNodeId == node.id
-        let probe = controller.probeStates[node.id] ?? .unknown
+        let isHovered = hoverCardId == node.id
+        let hasActiveToLocal = controller.activeLinks.contains { $0.providerId == node.id }
 
-        ZStack(alignment: .trailing) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(node.isLocal ? Color.accentColor.opacity(0.16) : Color.primary.opacity(0.06))
-                        .frame(width: 32, height: 32)
-                    Image(systemName: node.isLocal ? "laptopcomputer" : (node.proxyJumpChain.isEmpty ? "server.rack" : "cpu"))
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(node.isLocal ? Color.accentColor : Color.primary.opacity(0.85))
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 5) {
-                        Text(node.displayName)
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .lineLimit(1)
-                        probeBadge(probe, isLocal: node.isLocal)
-                    }
-                    Text(node.subtitle)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-            }
-            .padding(.horizontal, 10)
-            .frame(width: nodeWidth, height: nodeHeight)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(
-                        isDropTarget ? Color.green : (isSelected ? Color.accentColor : Color.primary.opacity(0.12)),
-                        lineWidth: (isDropTarget || isSelected) ? 2 : 1
-                    )
-            )
-            .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
-            .help(nodeTooltip(node: node, probe: probe))
-            .onTapGesture {
-                handleNodeTap(node)
-            }
-            .gesture(
-                DragGesture(minimumDistance: 6, coordinateSpace: .named("canvas"))
-                    .onChanged { value in
-                        let origin = nodeDragOrigins[node.id] ?? pos
-                        if nodeDragOrigins[node.id] == nil {
-                            nodeDragOrigins[node.id] = origin
-                        }
-                        let nx = min(max(nodeWidth / 2 + 16, origin.x + value.translation.width), max(nodeWidth + 40, canvasSize.width - nodeWidth / 2 - 16))
-                        let ny = min(max(nodeHeight / 2 + 16, origin.y + value.translation.height), max(nodeHeight + 40, canvasSize.height - nodeHeight / 2 - 84))
-                        positions[node.id] = CGPoint(x: nx, y: ny)
-                        pinnedNodeIds.insert(node.id)
-                    }
-                    .onEnded { _ in
-                        nodeDragOrigins.removeValue(forKey: node.id)
-                    }
-            )
-
-            // Right-side connect handle (drag from here to any target node to draw reverse SSH arc)
-            if !node.isLocal {
+        VStack(spacing: 7) {
+            ZStack {
+                // Soft ambient halo ring
                 Circle()
-                    .fill(draggingFromId == node.id ? Color.accentColor : Color(nsColor: .controlBackgroundColor))
-                    .frame(width: 14, height: 14)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                (isDropTarget ? emerald : (hasActiveToLocal ? emerald : cyanAccent)).opacity(isDropTarget ? 0.36 : 0.18),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: hubSize * 0.35,
+                            endRadius: hubSize * 0.85
+                        )
+                    )
+                    .frame(width: hubSize * 1.48, height: hubSize * 1.48)
+
+                // Frosted Apple medallion disc
+                Circle()
+                    .fill(.regularMaterial)
+                    .frame(width: hubSize, height: hubSize)
                     .overlay(
                         Circle()
-                            .strokeBorder(Color.accentColor.opacity(0.85), lineWidth: 1.8)
+                            .fill(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(colorScheme == .dark ? 0.12 : 0.55),
+                                        Color.clear
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
                     )
-                    .offset(x: 7)
-                    .help("拖到目标节点，让 \(node.displayName) 反向 SSH 连回目标")
-                    .gesture(
-                        DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas"))
-                            .onChanged { value in
-                                selectedSourceId = nil
-                                draggingFromId = node.id
-                                dragPoint = value.location
-                                hoveredNodeId = hitTestNode(at: value.location, excluding: node.id)
-                            }
-                            .onEnded { value in
-                                let target = hitTestNode(at: value.location, excluding: node.id)
-                                draggingFromId = nil
-                                dragPoint = nil
-                                hoveredNodeId = nil
-                                if let targetId = target {
-                                    openDraft(consumerId: node.id, providerId: targetId)
-                                }
-                            }
+                    .overlay(
+                        Circle()
+                            .strokeBorder(
+                                isDropTarget ? emerald : (isSelected ? cyanAccent : Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14)),
+                                lineWidth: (isDropTarget || isSelected) ? 2.4 : 1.1
+                            )
                     )
+                    .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12), radius: 16, y: 6)
+
+                Image(systemName: "laptopcomputer")
+                    .font(.system(size: 27, weight: .medium))
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: isDropTarget ? [emerald, cyanAccent] : [Color.primary, Color.primary.opacity(0.75)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .scaleEffect(isDropTarget ? 1.08 : (isHovered ? 1.03 : 1.0))
+
+                // Live local status dot on bottom-right rim
+                Circle()
+                    .fill(emerald)
+                    .frame(width: 10, height: 10)
+                    .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 2))
+                    .offset(x: hubSize * 0.33, y: hubSize * 0.33)
+            }
+
+            // Crisp floating label pill beneath hub
+            VStack(spacing: 1) {
+                Text(node.displayName)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                Text(node.effectiveUser)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 3.5)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.7)
+            )
+        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.78), value: isDropTarget)
+        .animation(.easeOut(duration: 0.15), value: isHovered)
+        .help("本机（\(node.effectiveUser)@localhost）— 将任意外围节点拖到此处即可反向连回本机")
+        .onHover { inside in
+            hoverCardId = inside ? node.id : (hoverCardId == node.id ? nil : hoverCardId)
+        }
+        .onTapGesture {
+            withAnimation(.snappy(duration: 0.22)) {
+                handleNodeTap(node)
             }
         }
         .position(pos)
     }
 
+    // MARK: - Orbiting Satellite Node Pill
+
+    @ViewBuilder
+    private func satelliteNodeCard(node: SSHNode, pos: CGPoint) -> some View {
+        let isSelected = selectedSourceId == node.id
+        let isDraggingThis = draggingFromId == node.id
+        let isDropTarget = draggingFromId != nil && draggingFromId != node.id && hoveredNodeId == node.id
+        let isHovered = hoverCardId == node.id
+        let probe = controller.probeStates[node.id] ?? .unknown
+        let isActiveEndpoint = controller.activeLinks.contains { $0.consumerId == node.id || $0.providerId == node.id }
+        let isMultiHop = !node.proxyJumpChain.isEmpty
+
+        HStack(spacing: 9) {
+            // Circular Apple glyph medallion
+            ZStack {
+                Circle()
+                    .fill(
+                        isDropTarget ? emerald.opacity(0.20)
+                            : (isActiveEndpoint ? emerald.opacity(0.16)
+                                : (isMultiHop ? Color.indigo.opacity(0.14) : Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06)))
+                    )
+                    .frame(width: 32, height: 32)
+                Image(systemName: isMultiHop ? "point.topleft.down.to.point.bottomright.curvepath" : "server.rack")
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(
+                        isDropTarget ? emerald
+                            : (isActiveEndpoint ? emerald
+                                : (isMultiHop ? Color.indigo : Color.primary.opacity(0.84)))
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(node.displayName)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                    probeBadge(probe)
+                }
+                if !node.subtitle.isEmpty {
+                    Text(node.subtitle)
+                        .font(.system(size: 9.8, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+
+            Spacer(minLength: 2)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: nodeWidth, height: nodeHeight)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [Color.white.opacity(colorScheme == .dark ? 0.08 : 0.42), Color.clear],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .allowsHitTesting(false)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 15, style: .continuous)
+                .strokeBorder(
+                    isDropTarget ? emerald
+                        : ((isSelected || isDraggingThis) ? cyanAccent
+                            : (isHovered ? Color.primary.opacity(0.24)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10))),
+                    lineWidth: (isDropTarget || isSelected || isDraggingThis) ? 2 : 0.9
+                )
+        )
+        .shadow(
+            color: (isDropTarget ? emerald : Color.black).opacity(
+                isDropTarget ? 0.28 : (colorScheme == .dark ? 0.30 : (isHovered ? 0.12 : 0.07))
+            ),
+            radius: isDropTarget ? 14 : (isHovered ? 12 : 8),
+            y: isHovered ? 4 : 3
+        )
+        .scaleEffect(isDropTarget ? 1.05 : (isHovered && draggingFromId == nil ? 1.02 : 1.0))
+        .animation(.spring(response: 0.25, dampingFraction: 0.78), value: isDropTarget)
+        .animation(.easeOut(duration: 0.14), value: isHovered)
+        .help(nodeTooltip(node: node, probe: probe))
+        .onHover { inside in
+            hoverCardId = inside ? node.id : (hoverCardId == node.id ? nil : hoverCardId)
+        }
+        .onTapGesture {
+            withAnimation(.snappy(duration: 0.22)) {
+                handleNodeTap(node)
+            }
+        }
+        // Effortless primary drag = draw reverse SSH arc! Hold Option (⌥) + drag = reposition node.
+        .gesture(
+            DragGesture(minimumDistance: 5, coordinateSpace: .named("canvas"))
+                .onChanged { value in
+                    let isOptionHeld = NSEvent.modifierFlags.contains(.option)
+                    if isOptionHeld && draggingFromId == nil {
+                        let origin = nodeDragOrigins[node.id] ?? pos
+                        if nodeDragOrigins[node.id] == nil {
+                            nodeDragOrigins[node.id] = origin
+                        }
+                        let nx = min(max(nodeWidth / 2 + 20, origin.x + value.translation.width), max(nodeWidth + 40, canvasSize.width - nodeWidth / 2 - 20))
+                        let ny = min(max(nodeHeight / 2 + 60, origin.y + value.translation.height), max(nodeHeight + 80, canvasSize.height - nodeHeight / 2 - 96))
+                        positions[node.id] = CGPoint(x: nx, y: ny)
+                        pinnedNodeIds.insert(node.id)
+                    } else if nodeDragOrigins[node.id] == nil {
+                        selectedSourceId = nil
+                        selectedLinkId = nil
+                        pendingDraft = nil
+                        draggingFromId = node.id
+                        dragPoint = value.location
+                        hoveredNodeId = hitTestNode(at: value.location, excluding: node.id)
+                    }
+                }
+                .onEnded { value in
+                    if nodeDragOrigins[node.id] != nil {
+                        nodeDragOrigins.removeValue(forKey: node.id)
+                        return
+                    }
+                    let target = hitTestNode(at: value.location, excluding: node.id)
+                    draggingFromId = nil
+                    dragPoint = nil
+                    hoveredNodeId = nil
+                    if let targetId = target {
+                        withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                            openDraft(consumerId: node.id, providerId: targetId)
+                        }
+                    }
+                }
+        )
+        .position(pos)
+    }
+
     private func nodeTooltip(node: SSHNode, probe: NodeProbeState) -> String {
+        let base: String
         if case .unreachable(let reason) = probe {
-            return "\(node.displayName) · 不可达：\(reason)"
+            base = "\(node.displayName) · 不可达：\(reason)"
+        } else if case .reachable(let ms) = probe {
+            base = "\(node.displayName) · SSH 握手 \(ms)ms"
+        } else {
+            base = "\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）"
         }
-        if case .reachable(let ms) = probe {
-            return "\(node.displayName) · SSH 握手耗时 \(ms)ms"
-        }
-        return node.isLocal ? "本机（\(node.effectiveUser)@localhost）" : "\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）"
+        return "\(base)\n直接拖拽到目标节点建立反向 SSH · 按住 ⌥ 拖动可移动位置"
     }
 
     @ViewBuilder
-    private func probeBadge(_ state: NodeProbeState, isLocal: Bool) -> some View {
-        if isLocal {
-            Circle().fill(Color.green).frame(width: 6, height: 6)
-        } else {
-            switch state {
-            case .unknown:
-                EmptyView()
-            case .probing:
-                ProgressView().controlSize(.mini).scaleEffect(0.6)
-            case .reachable(let rtt):
-                Text("\(rtt)ms")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.green)
-            case .unreachable:
-                Circle().fill(Color.red.opacity(0.85)).frame(width: 6, height: 6)
-            }
+    private func probeBadge(_ state: NodeProbeState) -> some View {
+        switch state {
+        case .unknown:
+            EmptyView()
+        case .probing:
+            ProgressView().controlSize(.mini).scaleEffect(0.55)
+        case .reachable(let rtt):
+            Text("\(rtt)ms")
+                .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                .foregroundStyle(emerald)
+        case .unreachable:
+            Circle().fill(Color.red.opacity(0.88)).frame(width: 6, height: 6)
         }
     }
+
+    // MARK: - Midpoint Arc Pill
 
     @ViewBuilder
     private func arcPill(link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
@@ -454,25 +797,33 @@ struct TopologyCanvasView: View {
         let isSelected = selectedLinkId == link.id
         let tint: Color = {
             switch link.state {
-            case .active: return low ? .orange : .green
-            case .connecting: return .blue
+            case .active: return low ? .orange : emerald
+            case .connecting: return cyanAccent
             case .failed: return .red
             case .stopping: return .gray
             }
         }()
 
         Button {
-            pendingDraft = nil
-            selectedSourceId = nil
-            selectedLinkId = (selectedLinkId == link.id) ? nil : link.id
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                pendingDraft = nil
+                selectedSourceId = nil
+                selectedLinkId = (selectedLinkId == link.id) ? nil : link.id
+            }
         } label: {
             HStack(spacing: 5) {
                 Circle().fill(tint).frame(width: 6, height: 6)
                 if let port = link.remotePort, link.state == .active {
+                    if link.agentMode?.isActive == true {
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(tint)
+                    }
                     Text(":\(port) · \(link.formattedRemaining(at: nowMono))")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
                 } else if case .connecting = link.state {
-                    Text("连接中…")
+                    Text("建立中…")
                         .font(.system(size: 10.5, weight: .medium))
                 } else if case .failed = link.state {
                     Text("失败")
@@ -482,131 +833,227 @@ struct TopologyCanvasView: View {
                         .font(.system(size: 10.5))
                 }
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
+            .padding(.horizontal, 9.5)
+            .padding(.vertical, 4.5)
             .background(.regularMaterial, in: Capsule())
             .overlay(
                 Capsule()
                     .strokeBorder(tint.opacity(isSelected ? 0.95 : 0.45), lineWidth: isSelected ? 1.6 : 1)
             )
-            .shadow(color: Color.black.opacity(0.10), radius: 5, y: 2)
+            .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.30 : 0.10), radius: 7, y: 2)
         }
         .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Floating Sheet
+    // MARK: - Bottom Floating Apple Dock
 
     @ViewBuilder
-    private func bottomOverlay(nowMono: ContinuousClock.Instant) -> some View {
-        if let draft = pendingDraft,
-           let consumer = controller.topology.node(id: draft.consumerId),
-           let provider = controller.topology.node(id: draft.providerId) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("让")
-                            .foregroundStyle(.secondary)
-                        Text(consumer.displayName)
-                            .fontWeight(.semibold)
-                        Image(systemName: "arrow.right")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(.green)
-                        Text("反向 SSH 连回")
-                            .foregroundStyle(.secondary)
-                        Text(provider.displayName)
-                            .fontWeight(.semibold)
-                    }
-                    .font(.system(size: 12.5))
-
-                    Text("请求在 \(consumer.displayName) 绑定 127.0.0.1 临时端口（受远端 GatewayPorts 策略约束）· 0 残留")
-                        .font(.system(size: 10.5))
+    private func bottomFloatingDock(nowMono: ContinuousClock.Instant) -> some View {
+        if let fromId = draggingFromId,
+           let fromNode = controller.topology.node(id: fromId),
+           let targetId = hoveredNodeId,
+           let targetNode = controller.topology.node(id: targetId) {
+            HStack(spacing: 8) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(emerald)
+                Text("松手建立：")
+                    .foregroundStyle(.secondary)
+                Text(fromNode.displayName)
+                    .fontWeight(.semibold)
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10.5, weight: .bold))
+                    .foregroundStyle(emerald)
+                Text(targetNode.displayName)
+                    .fontWeight(.semibold)
+            }
+            .font(.system(size: 12))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(emerald.opacity(0.45), lineWidth: 1))
+            .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
+            .transition(.scale(scale: 0.95).combined(with: .opacity))
+        } else if let draft = pendingDraft,
+                  let consumer = controller.topology.node(id: draft.consumerId),
+                  let provider = controller.topology.node(id: draft.providerId) {
+            draftCard(draft: draft, consumer: consumer, provider: provider)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else if let selId = selectedLinkId,
+                  let link = controller.links.first(where: { $0.id == selId }) {
+            inspectorCard(link: link, nowMono: nowMono)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+        } else {
+            // Ultra-quiet single-line guide pill
+            HStack(spacing: 7) {
+                if let srcId = selectedSourceId, let src = controller.topology.node(id: srcId) {
+                    Circle().fill(cyanAccent).frame(width: 6, height: 6)
+                    Text("已选「\(src.displayName)」— 再点击目标节点建立反向 SSH（Esc 取消）")
+                        .foregroundStyle(.primary)
+                } else if controller.topology.nodes.count <= 1 {
+                    Image(systemName: "doc.text.magnifyingglass")
+                        .foregroundStyle(.secondary)
+                    Text("未在 ~/.ssh/config 发现远程 Host，配置后点击右上角「刷新」")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Image(systemName: "hand.draw")
+                        .foregroundStyle(.secondary)
+                    Text("从任意节点直接拖线到目标建立免密反向 SSH · 按住 ⌥ 可拖动位置")
                         .foregroundStyle(.secondary)
                 }
+            }
+            .font(.system(size: 11.5))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 7)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.7)
+            )
+        }
+    }
 
-                if !provider.isLocal {
-                    Button {
-                        pendingDraft = PendingDraft(consumerId: provider.id, providerId: consumer.id, ttl: draft.ttl)
-                    } label: {
-                        Image(systemName: "arrow.left.arrow.right")
-                            .font(.system(size: 11))
+    private func draftCard(draft: PendingDraft, consumer: SSHNode, provider: SSHNode) -> some View {
+        HStack(spacing: 14) {
+            VStack(alignment: .leading, spacing: 3.5) {
+                HStack(spacing: 6) {
+                    Text(consumer.displayName)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07), in: Capsule())
+
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(emerald)
+
+                    Text(provider.displayName)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(emerald.opacity(0.14), in: Capsule())
+                        .foregroundStyle(emerald)
+
+                    if !provider.isLocal {
+                        Button {
+                            withAnimation(.snappy(duration: 0.18)) {
+                                pendingDraft = PendingDraft(consumerId: provider.id, providerId: consumer.id, ttl: draft.ttl)
+                            }
+                        } label: {
+                            Image(systemName: "arrow.left.arrow.right")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .padding(5)
+                                .background(Color.primary.opacity(0.06), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("对调方向")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("对调方向")
                 }
 
-                Picker("", selection: Binding(
-                    get: { draft.ttl },
-                    set: { pendingDraft?.ttl = $0 }
-                )) {
-                    ForEach(RelayTTL.allCases) { ttl in
-                        Text(ttl.label).tag(ttl)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .frame(width: 176)
+                Text("在 \(consumer.displayName) 映射临时回环端口与单密钥免密通道 · 私钥永不离开本机 · 0 残留")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
 
-                Button("取消") {
+            Spacer(minLength: 4)
+
+            Picker("", selection: Binding(
+                get: { draft.ttl },
+                set: { pendingDraft?.ttl = $0 }
+            )) {
+                ForEach(RelayTTL.allCases) { ttl in
+                    Text(ttl.label).tag(ttl)
+                }
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 172)
+
+            Button("取消") {
+                withAnimation(.snappy(duration: 0.2)) {
                     pendingDraft = nil
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
 
-                Button("建立反向 SSH") {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
                     controller.createRelay(consumerId: consumer.id, providerId: provider.id, ttl: draft.ttl)
                     pendingDraft = nil
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.green)
-                .controlSize(.regular)
+            } label: {
+                Text("建立反向 SSH")
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(
+                        LinearGradient(colors: [emerald, cyanAccent], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .foregroundStyle(.white)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.green.opacity(0.35), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.14), radius: 14, y: 6)
-        } else if let selId = selectedLinkId,
-                  let link = controller.links.first(where: { $0.id == selId }) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text("\(link.consumerName) ⇢ \(link.providerName)")
-                            .font(.system(size: 12.5, weight: .semibold))
-                        if link.state == .active {
-                            Text("剩余 \(link.formattedRemaining(at: nowMono))")
-                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(link.isLowTTL(at: nowMono) ? .orange : .green)
-                        }
-                    }
-                    if case .failed(let reason) = link.state {
-                        Text(reason)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.red)
-                    } else if let cmd = link.sshCommand {
-                        Text(cmd)
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    } else if case .connecting(let stage) = link.state {
-                        Text(stage)
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 820)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(emerald.opacity(0.32), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 20, y: 8)
+    }
+
+    private func inspectorCard(link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(link.consumerName)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                    Image(systemName: "arrow.right")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(link.state == .active ? emerald : .secondary)
+                    Text(link.providerName)
+                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                 }
 
-                Spacer(minLength: 8)
+                if let mode = link.agentMode, link.state == .active {
+                    HStack(spacing: 4) {
+                        Image(systemName: mode.isActive ? "key.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 9))
+                        Text(mode.badgeText)
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .padding(.horizontal, 7.5)
+                    .padding(.vertical, 2.5)
+                    .background((mode.isActive ? emerald : Color.orange).opacity(0.14), in: Capsule())
+                    .foregroundStyle(mode.isActive ? emerald : Color.orange)
+                }
+
+                if link.state == .active {
+                    Text("剩余 \(link.formattedRemaining(at: nowMono))")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(link.isLowTTL(at: nowMono) ? Color.orange : Color.secondary)
+                }
+
+                Spacer()
 
                 if let sshCmd = link.sshCommand, let scpCmd = link.scpCommand {
-                    Button(copiedTag == "ssh-\(link.id)" ? "已复制 SSH ✓" : "复制 SSH") {
+                    Button {
                         copy(sshCmd, tag: "ssh-\(link.id)")
+                    } label: {
+                        Label(copiedTag == "ssh-\(link.id)" ? "已复制" : "复制 SSH", systemImage: copiedTag == "ssh-\(link.id)" ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(emerald)
                     .controlSize(.small)
 
-                    Button(copiedTag == "scp-\(link.id)" ? "已复制 SCP ✓" : "复制 SCP") {
+                    Button(copiedTag == "scp-\(link.id)" ? "已复制 ✓" : "SCP") {
                         copy(scpCmd, tag: "scp-\(link.id)")
                     }
                     .buttonStyle(.bordered)
@@ -638,23 +1085,55 @@ struct TopologyCanvasView: View {
                     .controlSize(.small)
                 } else {
                     Button("断开", role: .destructive) {
-                        controller.disconnect(linkId: link.id)
-                        selectedLinkId = nil
+                        withAnimation(.snappy(duration: 0.2)) {
+                            controller.disconnect(linkId: link.id)
+                            selectedLinkId = nil
+                        }
                     }
                     .buttonStyle(.bordered)
                     .tint(.red)
                     .controlSize(.small)
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Color.primary.opacity(0.12), lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(0.14), radius: 14, y: 6)
+
+            if case .failed(let reason) = link.state {
+                Text(reason)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.red)
+            } else if let cmd = link.sshCommand {
+                HStack(spacing: 8) {
+                    Text(cmd)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.primary.opacity(0.88))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Text("免确认 · 不污染 known_hosts")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6.5)
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            } else if case .connecting(let stage) = link.state {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(stage)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 820)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 20, y: 8)
     }
 
     // MARK: - Interaction & Geometry Helpers
@@ -690,33 +1169,32 @@ struct TopologyCanvasView: View {
         }
     }
 
-    /// Hit-test in reverse declaration order so topmost rendered card wins when cards overlap.
+    /// Hit-test in reverse declaration order so topmost rendered card wins when overlapping.
     private func hitTestNode(at pt: CGPoint, excluding: String) -> String? {
         for node in controller.topology.nodes.reversed() where node.id != excluding {
             guard let pos = positions[node.id] else { continue }
-            let rect = CGRect(
-                x: pos.x - nodeWidth / 2 - 8,
-                y: pos.y - nodeHeight / 2 - 8,
-                width: nodeWidth + 16,
-                height: nodeHeight + 16
-            )
-            if rect.contains(pt) {
-                return node.id
+            if node.isLocal {
+                let d = hypot(pt.x - pos.x, pt.y - pos.y)
+                if d <= hubSize * 0.72 {
+                    return node.id
+                }
+            } else {
+                let rect = CGRect(
+                    x: pos.x - nodeWidth / 2 - 10,
+                    y: pos.y - nodeHeight / 2 - 10,
+                    width: nodeWidth + 20,
+                    height: nodeHeight + 20
+                )
+                if rect.contains(pt) {
+                    return node.id
+                }
             }
         }
         return nil
     }
 
-    /// Constant positive signed lift with per-direction normal ensures A->B and B->A always bow to opposite sides!
-    private static let arcLift: CGFloat = 52
-
-    private func curvedArcPath(from: CGPoint, to: CGPoint, lift: CGFloat) -> Path {
-        var path = Path()
-        path.move(to: from)
-        let ctrl = arcControlPoint(from: from, to: to, lift: lift)
-        path.addQuadCurve(to: to, control: ctrl)
-        return path
-    }
+    /// Constant positive signed lift ensures A->B and B->A always curve cleanly to opposite sides.
+    private static let arcLift: CGFloat = 54
 
     private func arcControlPoint(from: CGPoint, to: CGPoint, lift: CGFloat) -> CGPoint {
         let mid = CGPoint(x: (from.x + to.x) / 2, y: (from.y + to.y) / 2)
@@ -736,12 +1214,73 @@ struct TopologyCanvasView: View {
         )
     }
 
+    /// Trims a ray leaving `from` toward `toward` so lines & arrowheads terminate cleanly at the node rim.
+    private func trimPoint(from: CGPoint, toward: CGPoint, nodeId: String, extraGap: CGFloat = 3) -> CGPoint {
+        let dx = toward.x - from.x
+        let dy = toward.y - from.y
+        let len = hypot(dx, dy)
+        guard len > 1 else { return from }
+        let ux = dx / len
+        let uy = dy / len
+
+        if nodeId == SSHNode.localNodeID {
+            let r = hubSize / 2 + extraGap
+            return CGPoint(x: from.x + ux * r, y: from.y + uy * r)
+        }
+        let hw = nodeWidth / 2 + extraGap
+        let hh = nodeHeight / 2 + extraGap
+        let tx = abs(ux) > 0.001 ? hw / abs(ux) : .greatestFiniteMagnitude
+        let ty = abs(uy) > 0.001 ? hh / abs(uy) : .greatestFiniteMagnitude
+        let t = min(tx, ty)
+        return CGPoint(x: from.x + ux * t, y: from.y + uy * t)
+    }
+
+    private func arrowheadPath(tip: CGPoint, control: CGPoint, length: CGFloat, halfWidth: CGFloat) -> Path {
+        let dx = tip.x - control.x
+        let dy = tip.y - control.y
+        let len = max(1, hypot(dx, dy))
+        let ux = dx / len
+        let uy = dy / len
+        let px = -uy
+        let py = ux
+        let base = CGPoint(x: tip.x - ux * length, y: tip.y - uy * length)
+        var p = Path()
+        p.move(to: tip)
+        p.addLine(to: CGPoint(x: base.x + px * halfWidth, y: base.y + py * halfWidth))
+        p.addLine(to: CGPoint(x: base.x - px * halfWidth, y: base.y - py * halfWidth))
+        p.closeSubpath()
+        return p
+    }
+
+    // MARK: - Radial Concentric Layout Engine
+
+    private func canvasCenter(for size: CGSize) -> CGPoint {
+        // Visually balanced center accounting for top HUD & bottom floating dock
+        CGPoint(x: size.width * 0.5, y: size.height * 0.49)
+    }
+
+    private func orbitalRadii(for size: CGSize) -> (r1: CGSize, r2: CGSize) {
+        let usableW = max(260, size.width - nodeWidth - 76)
+        let usableH = max(220, size.height - nodeHeight - 170)
+        let hasOuter = depths.values.contains { $0 >= 2 }
+        let r1Scale: CGFloat = hasOuter ? 0.29 : 0.38
+        let r1 = CGSize(
+            width: min(max(135, usableW * r1Scale), hasOuter ? 255 : 330),
+            height: min(max(105, usableH * r1Scale), hasOuter ? 178 : 225)
+        )
+        let r2 = CGSize(
+            width: min(max(r1.width + 115, usableW * 0.48), 425),
+            height: min(max(r1.height + 85, usableH * 0.47), 275)
+        )
+        return (r1, r2)
+    }
+
     private func clampPositions(to size: CGSize) {
-        let minX = nodeWidth / 2 + 16
-        let maxX = max(minX, size.width - nodeWidth / 2 - 16)
-        let minY = nodeHeight / 2 + 16
-        let maxY = max(minY, size.height - nodeHeight / 2 - 84)
-        for (k, pt) in positions {
+        let minX = nodeWidth / 2 + 20
+        let maxX = max(minX, size.width - nodeWidth / 2 - 20)
+        let minY = nodeHeight / 2 + 60
+        let maxY = max(minY, size.height - nodeHeight / 2 - 96)
+        for (k, pt) in positions where k != SSHNode.localNodeID {
             positions[k] = CGPoint(
                 x: min(max(minX, pt.x), maxX),
                 y: min(max(minY, pt.y), maxY)
@@ -749,64 +1288,114 @@ struct TopologyCanvasView: View {
         }
     }
 
-    private func recomputeLayout(in size: CGSize, force: Bool) {
+    private func recomputeRadialLayout(in size: CGSize, force: Bool) {
         let nodes = controller.topology.nodes
         guard !nodes.isEmpty else { return }
 
         let localID = SSHNode.localNodeID
         var childrenByParent: [String: [String]] = [:]
+        var parentByNode: [String: String] = [:]
         for e in controller.topology.staticEdges {
             childrenByParent[e.from, default: []].append(e.to)
+            if parentByNode[e.to] == nil {
+                parentByNode[e.to] = e.from
+            }
         }
-        var depth: [String: Int] = [localID: 0]
+
+        // BFS depths from central This Mac
+        var depthMap: [String: Int] = [localID: 0]
         var queue = [localID]
         var head = 0
         while head < queue.count {
             let cur = queue[head]
             head += 1
-            let d = depth[cur] ?? 0
-            for nxt in childrenByParent[cur] ?? [] where depth[nxt] == nil {
-                depth[nxt] = d + 1
+            let d = depthMap[cur] ?? 0
+            for nxt in childrenByParent[cur] ?? [] where depthMap[nxt] == nil {
+                depthMap[nxt] = d + 1
                 queue.append(nxt)
             }
         }
-        for n in nodes where depth[n.id] == nil {
-            depth[n.id] = 1
+        for n in nodes where depthMap[n.id] == nil {
+            depthMap[n.id] = 1
+            childrenByParent[localID, default: []].append(n.id)
+            parentByNode[n.id] = localID
         }
+        depths = depthMap
 
-        let maxDepth = max(1, depth.values.max() ?? 1)
-        var byLayer: [Int: [SSHNode]] = [:]
-        for n in nodes {
-            byLayer[depth[n.id] ?? 1, default: []].append(n)
-        }
-
-        let padX: CGFloat = 112
-        let padTop: CGFloat = 64
-        let padBottom: CGFloat = 108
-        let usableW = max(360, size.width - padX * 2)
-        let usableH = max(240, size.height - padTop - padBottom)
-
+        let center = canvasCenter(for: size)
+        let radii = orbitalRadii(for: size)
         var next = force ? [:] : positions
-        for layer in 0...maxDepth {
-            let group = byLayer[layer] ?? []
-            guard !group.isEmpty else { continue }
-            let x = padX + (maxDepth > 0 ? usableW * CGFloat(layer) / CGFloat(maxDepth) : 0)
-            let count = group.count
+        next[localID] = center
+
+        // Subtree leaf weight so branches with children get proportional angular sectors
+        func weight(of id: String, visited: Set<String> = []) -> CGFloat {
+            if visited.contains(id) { return 1 }
+            let kids = (childrenByParent[id] ?? []).filter { (depthMap[$0] ?? 1) > (depthMap[id] ?? 0) }
+            if kids.isEmpty { return 1 }
+            var v = visited
+            v.insert(id)
+            return max(1.2, kids.reduce(0) { $0 + weight(of: $1, visited: v) })
+        }
+
+        let ring1 = nodes.filter { !$0.isLocal && (depthMap[$0.id] ?? 1) == 1 }
+        let totalWeight = max(1, ring1.reduce(CGFloat(0)) { $0 + weight(of: $1.id) })
+
+        // Choose harmonious starting angle depending on ring-1 node count
+        let startAngle: CGFloat = {
+            switch ring1.count {
+            case 1: return 0
+            case 2: return 0           // Left & Right symmetric horizontal pair
+            case 3: return -.pi / 2    // Crisp Apple triangle (top + bottom-left + bottom-right)
+            case 4: return -.pi / 4    // Balanced 4-quadrant diamond/corners
+            default: return -.pi / 2   // Clockface from 12 o'clock
+            }
+        }()
+
+        var angleByNode: [String: CGFloat] = [:]
+        var cursor = startAngle
+        for node in ring1 {
+            let w = weight(of: node.id)
+            let span = (2 * .pi) * (w / totalWeight)
+            let theta = cursor + span / 2
+            angleByNode[node.id] = theta
+            if force || !pinnedNodeIds.contains(node.id) || next[node.id] == nil {
+                next[node.id] = CGPoint(
+                    x: center.x + cos(theta) * radii.r1.width,
+                    y: center.y + sin(theta) * radii.r1.height
+                )
+            }
+            cursor += span
+        }
+
+        // Place Ring 2+ (ProxyJump downstream) fanning smoothly along their parent's sector
+        let outerNodes = nodes.filter { (depthMap[$0.id] ?? 0) >= 2 }
+        var groupedByParent: [String: [SSHNode]] = [:]
+        for n in outerNodes {
+            let p = parentByNode[n.id] ?? localID
+            groupedByParent[p, default: []].append(n)
+        }
+
+        for (parentId, group) in groupedByParent {
+            let parentAngle = angleByNode[parentId] ?? 0
+            let spread: CGFloat = min(0.55, max(0.32, 0.34 * CGFloat(group.count - 1)))
             for (idx, node) in group.enumerated() {
-                if !force && pinnedNodeIds.contains(node.id), next[node.id] != nil {
-                    continue
+                let offset: CGFloat = group.count == 1
+                    ? 0
+                    : -spread / 2 + spread * CGFloat(idx) / CGFloat(max(1, group.count - 1))
+                let theta = parentAngle + offset
+                angleByNode[node.id] = theta
+                if force || !pinnedNodeIds.contains(node.id) || next[node.id] == nil {
+                    let d = CGFloat(min(3, depthMap[node.id] ?? 2))
+                    let extra = d > 2 ? CGFloat(1.08) : CGFloat(1.0)
+                    next[node.id] = CGPoint(
+                        x: center.x + cos(theta) * radii.r2.width * extra,
+                        y: center.y + sin(theta) * radii.r2.height * extra
+                    )
                 }
-                let y: CGFloat
-                if count == 1 {
-                    y = padTop + usableH * 0.48
-                } else {
-                    y = padTop + usableH * (CGFloat(idx) / CGFloat(count - 1))
-                }
-                next[node.id] = CGPoint(x: x, y: y)
             }
         }
-        let liveIds = Set(nodes.map(\.id))
-        positions = next.filter { liveIds.contains($0.key) }
+
+        positions = next
         clampPositions(to: size)
     }
 

@@ -7,65 +7,99 @@ struct MenuBarPopoverView: View {
     @ObservedObject var updater: UpdateManager
     let onOpenTopology: () -> Void
     @State private var copiedLinkId: String?
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var emerald: Color { Color(red: 0.14, green: 0.78, blue: 0.56) }
+    private var cyanAccent: Color { Color(red: 0.16, green: 0.68, blue: 0.94) }
 
     var body: some View {
         let _ = controller.displayTick
         let nowMono = ContinuousClock.now
 
         VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack(spacing: 8) {
-                Image(systemName: "point.3.connected.trianglepath.dotted")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.tint)
-                Text("Retunnel")
-                    .font(.system(size: 13.5, weight: .semibold))
-                Text("v\(updater.currentVersionString)")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                if !controller.activeLinks.isEmpty {
-                    Text("\(controller.activeLinks.count)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(Color.green.opacity(0.18), in: Capsule())
-                        .foregroundStyle(.green)
+            // Apple Control-Center Header
+            HStack(spacing: 9) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(
+                            LinearGradient(
+                                colors: [emerald.opacity(0.22), cyanAccent.opacity(0.18)],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                        )
+                        .frame(width: 28, height: 28)
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(
+                            LinearGradient(colors: [emerald, cyanAccent], startPoint: .topLeading, endPoint: .bottomTrailing)
+                        )
                 }
+
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 6) {
+                        Text("Retunnel")
+                            .font(.system(size: 13.5, weight: .semibold, design: .rounded))
+                        Text("v\(updater.currentVersionString)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                    Text(controller.activeLinks.isEmpty
+                         ? "\(max(0, controller.topology.nodes.count - 1)) 台 SSH 主机就绪"
+                         : "\(controller.activeLinks.count) 条反向隧道生效中")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(controller.activeLinks.isEmpty ? AnyShapeStyle(.secondary) : AnyShapeStyle(emerald))
+                }
+
                 Spacer()
+
                 Button {
                     onOpenTopology()
                 } label: {
-                    Label("拓扑画布", systemImage: "network")
-                        .font(.system(size: 11.5, weight: .medium))
+                    HStack(spacing: 4) {
+                        Image(systemName: "circle.hexagongrid.fill")
+                            .font(.system(size: 10.5))
+                        Text("拓扑画布")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        LinearGradient(colors: [emerald, cyanAccent], startPoint: .leading, endPoint: .trailing),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(.white)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .buttonStyle(.plain)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 11)
+            .padding(.vertical, 12)
 
-            // Update banner (only shown when a newer GitHub Release exists or update is in progress)
             updateBanner
 
-            Divider()
+            Divider().opacity(0.55)
 
-            // Active & recent links
             if controller.links.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "arrow.triangle.swap")
-                        .font(.system(size: 22))
-                        .foregroundStyle(.tertiary)
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.05))
+                            .frame(width: 42, height: 42)
+                        Image(systemName: "point.3.connected.trianglepath.dotted")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                    }
                     Text("当前无生效的反向 SSH 通道")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 12, weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
-                    Text("已自动解析 ~/.ssh/config 中 \(max(0, controller.topology.nodes.count - 1)) 台设备，打开画布拖线即通")
-                        .font(.system(size: 11))
+                    Text("打开中心发散拓扑画布，拖拽任意两台设备即可免密连通")
+                        .font(.system(size: 10.5))
                         .foregroundStyle(.tertiary)
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 8) {
@@ -75,15 +109,15 @@ struct MenuBarPopoverView: View {
                     }
                     .padding(12)
                 }
-                .frame(maxHeight: 280)
+                .frame(maxHeight: 290)
             }
 
             if let notice = controller.lastNotice {
-                Divider()
+                Divider().opacity(0.55)
                 HStack(spacing: 6) {
-                    Image(systemName: "info.circle")
+                    Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(emerald.opacity(0.85))
                     Text(notice)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
@@ -95,26 +129,28 @@ struct MenuBarPopoverView: View {
                 .padding(.vertical, 7)
             }
 
-            Divider()
+            Divider().opacity(0.55)
 
             // Footer controls
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 if !controller.activeLinks.isEmpty {
                     Button(role: .destructive) {
                         controller.killAll()
                     } label: {
-                        Label("全部熔断", systemImage: "bolt.slash.fill")
-                            .font(.system(size: 11.5, weight: .medium))
+                        Label("全部断开", systemImage: "bolt.slash.fill")
+                            .font(.system(size: 11, weight: .medium))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .tint(.red)
                 }
+
                 Button {
                     controller.reloadConfig()
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
                 .help("重新读取 ~/.ssh/config")
@@ -124,6 +160,7 @@ struct MenuBarPopoverView: View {
                 } label: {
                     Image(systemName: "arrow.down.circle")
                         .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.borderless)
                 .help("检查 GitHub 新版本")
@@ -138,24 +175,24 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(.secondary)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
+            .padding(.vertical, 10)
         }
-        .frame(width: 356)
+        .frame(width: 368)
     }
 
     @ViewBuilder
     private var updateBanner: some View {
         switch updater.state {
         case .available(let rel):
-            Divider()
+            Divider().opacity(0.55)
             HStack(spacing: 8) {
                 Image(systemName: "sparkles")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(.blue)
+                    .foregroundStyle(cyanAccent)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("发现新版本 v\(rel.version)")
                         .font(.system(size: 11.5, weight: .semibold))
-                    Text("GitHub Releases 自动校检升级")
+                    Text("GitHub Releases SHA-256 校验更新")
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                 }
@@ -172,88 +209,74 @@ struct MenuBarPopoverView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-            .background(Color.accentColor.opacity(0.08))
+            .background(cyanAccent.opacity(0.08))
         case .checking:
-            Divider()
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text("正在检查 GitHub 更新…")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            statusStrip(icon: nil, spinning: true, text: "正在检查 GitHub 更新…")
         case .downloading(let v):
-            Divider()
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text("正在下载 v\(v) 并校验 SHA-256…")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            statusStrip(icon: nil, spinning: true, text: "正在下载 v\(v) 并校验 SHA-256…")
         case .installing(let v):
-            Divider()
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.mini)
-                Text("正在安装 v\(v) 并重启…")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            statusStrip(icon: nil, spinning: true, text: "正在安装 v\(v) 并重启…")
         case .upToDate(let v):
-            Divider()
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.green)
-                Text("已是最新版本 v\(v)")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-                Spacer()
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
+            statusStrip(icon: "checkmark.circle.fill", iconColor: emerald, spinning: false, text: "已是最新版本 v\(v)")
         case .error(let msg):
-            Divider()
+            statusStrip(icon: "exclamationmark.triangle", iconColor: .orange, spinning: false, text: msg)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    private func statusStrip(icon: String?, iconColor: Color = .secondary, spinning: Bool, text: String) -> some View {
+        VStack(spacing: 0) {
+            Divider().opacity(0.55)
             HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.orange)
-                Text(msg)
+                if spinning {
+                    ProgressView().controlSize(.mini)
+                } else if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(iconColor)
+                }
+                Text(text)
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Spacer()
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-        case .idle:
-            EmptyView()
+            .padding(.vertical, 6.5)
         }
     }
 
     @ViewBuilder
     private func linkRow(_ link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
         let low = link.isLowTTL(at: nowMono)
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(statusColor(link, low: low))
                     .frame(width: 7, height: 7)
-                Text("\(link.consumerName) ⇢ \(link.providerName)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
+                Text(link.consumerName)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(statusColor(link, low: low))
+                Text(link.providerName)
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+
+                if let mode = link.agentMode, link.state == .active, mode.isActive {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 8.5))
+                        .foregroundStyle(emerald)
+                        .help(mode.badgeText)
+                }
+
                 Spacer()
+
                 switch link.state {
                 case .active:
                     Text(link.formattedRemaining(at: nowMono))
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
                         .foregroundStyle(low ? Color.orange : Color.secondary)
                 case .connecting(let stage):
                     HStack(spacing: 4) {
@@ -295,7 +318,7 @@ struct MenuBarPopoverView: View {
             } else if let cmd = link.sshCommand {
                 HStack(spacing: 6) {
                     Text(cmd)
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -338,17 +361,17 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.75), in: RoundedRectangle(cornerRadius: 9))
+        .background(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.07), lineWidth: 0.8)
         )
     }
 
     private func statusColor(_ link: RelayLink, low: Bool) -> Color {
         switch link.state {
-        case .active: return low ? .orange : .green
-        case .connecting: return .blue
+        case .active: return low ? .orange : emerald
+        case .connecting: return cyanAccent
         case .stopping: return .gray
         case .failed: return .red
         }

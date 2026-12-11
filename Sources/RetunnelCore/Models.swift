@@ -148,6 +148,8 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
     public let requestedTTL: RelayTTL
     public var remotePort: Int?
     public var localBridgeSocket: String?
+    public var remoteAgentSocket: String?
+    public var agentMode: AgentRelayMode?
     public let createdAt: Date
     public var expiresAt: Date
     public var deadline: ContinuousClock.Instant
@@ -164,6 +166,8 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         requestedTTL: RelayTTL = .min30,
         remotePort: Int? = nil,
         localBridgeSocket: String? = nil,
+        remoteAgentSocket: String? = nil,
+        agentMode: AgentRelayMode? = nil,
         createdAt: Date = Date(),
         expiresAt: Date,
         deadline: ContinuousClock.Instant? = nil,
@@ -179,6 +183,8 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         self.requestedTTL = requestedTTL
         self.remotePort = remotePort
         self.localBridgeSocket = localBridgeSocket
+        self.remoteAgentSocket = remoteAgentSocket
+        self.agentMode = agentMode
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         let dur = max(0, expiresAt.timeIntervalSince(createdAt))
@@ -194,21 +200,29 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private var agentEnvPrefix: String {
+        guard let sock = remoteAgentSocket, !sock.isEmpty else { return "" }
+        return "SSH_AUTH_SOCK=\(sock) "
+    }
+
     /// Only expose copyable commands while the relay is actively up.
+    /// Uses `-o NoHostAuthenticationForLocalhost=yes` to avoid transient port known_hosts clutter & yes/no prompts.
     public var sshCommand: String? {
         guard state == .active, let port = remotePort, port > 0 else { return nil }
+        let base = "\(agentEnvPrefix)ssh -o NoHostAuthenticationForLocalhost=yes -p \(port)"
         if Self.isSafeSSHUser(providerUser) {
-            return "ssh -p \(port) \(providerUser)@127.0.0.1"
+            return "\(base) \(providerUser)@127.0.0.1"
         }
-        return "ssh -p \(port) -l \(Self.shellQuote(providerUser)) 127.0.0.1"
+        return "\(base) -l \(Self.shellQuote(providerUser)) 127.0.0.1"
     }
 
     public var scpCommand: String? {
         guard state == .active, let port = remotePort, port > 0 else { return nil }
+        let base = "\(agentEnvPrefix)scp -o NoHostAuthenticationForLocalhost=yes -P \(port)"
         if Self.isSafeSSHUser(providerUser) {
-            return "scp -P \(port) \(providerUser)@127.0.0.1:/path/to/file ."
+            return "\(base) \(providerUser)@127.0.0.1:/path/to/file ."
         }
-        return "scp -P \(port) -o User=\(Self.shellQuote(providerUser)) 127.0.0.1:/path/to/file ."
+        return "\(base) -o User=\(Self.shellQuote(providerUser)) 127.0.0.1:/path/to/file ."
     }
 
     public func remainingSeconds(at now: ContinuousClock.Instant = .now) -> Int {
