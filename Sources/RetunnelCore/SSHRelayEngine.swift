@@ -1084,7 +1084,7 @@ public final class RetunnelController: ObservableObject {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         proc.arguments = [
             "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=4",
+            "-o", "ConnectTimeout=6",
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
             "-o", "ClearAllForwardings=yes",
@@ -1092,7 +1092,7 @@ public final class RetunnelController: ObservableObject {
             "-o", "ForkAfterAuthentication=no",
             "-o", "NumberOfPasswordPrompts=0"
         ] + sshTargetArgs(for: viaNode) + [
-            "cat ~/.ssh/config ~/.ssh/config.d/* 2>/dev/null || true"
+            "/bin/sh -c 'cat \"$HOME/.ssh/config\" 2>/dev/null; for f in \"$HOME/.ssh/config.d\"/*; do [ -f \"$f\" ] && cat \"$f\" 2>/dev/null; done; true'"
         ]
         proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
@@ -1119,7 +1119,7 @@ public final class RetunnelController: ObservableObject {
             return []
         }
 
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(8))
         while proc.isRunning && ContinuousClock.now < deadline {
             if group.isCancelled {
                 proc.terminate()

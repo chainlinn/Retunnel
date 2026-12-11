@@ -158,12 +158,35 @@ struct TopologyCanvasView: View {
                 .scaleEffect(effectiveScale, anchor: .center)
                 .offset(effectivePan)
 
-                // Fixed Apple Liquid-Glass HUD Chrome (Top Bar + Bottom Dock + Bottom-Right Zoom Pill)
+                // Fixed Apple Liquid-Glass HUD Chrome (Top Bar + Floating Notice Toast + Bottom Dock + Bottom-Right Zoom Pill)
                 VStack(spacing: 0) {
                     floatingTopHUD
                         .padding(.top, 12)
                         .padding(.leading, 78) // Clear macOS traffic lights cleanly
                         .padding(.trailing, 16)
+
+                    if let notice = controller.lastNotice {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(cyanAccent)
+                            Text(notice)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6.5)
+                        .background(.regularMaterial, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(cyanAccent.opacity(0.28), lineWidth: 0.9)
+                        )
+                        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.08), radius: 10, y: 4)
+                        .padding(.top, 10)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
 
                     Spacer()
 

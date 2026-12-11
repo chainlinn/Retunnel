@@ -76,12 +76,12 @@ public enum SSHConfigParser {
         }
 
         for rawLine in text.components(separatedBy: .newlines) {
-            let line = stripComment(rawLine).trimmingCharacters(in: .whitespaces)
+            let line = stripComment(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty else { continue }
 
             let (keyRaw, valRaw) = splitKeyValue(line)
             let key = keyRaw.lowercased()
-            let val = valRaw.trimmingCharacters(in: .whitespaces)
+            let val = valRaw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !key.isEmpty, !val.isEmpty else { continue }
 
             if key == "include" {

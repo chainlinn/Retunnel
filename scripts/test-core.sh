@@ -279,29 +279,15 @@ expect(sendAgentFrame(makeSignReq(blob: k2))?.first == 5, "disallowed key sign r
 expect(sendAgentFrame(Data([17, 0, 0, 0, 0]))?.first == 5, "mutating opcode strictly rejected")
 proxy.stop()
 
-// 8. Outer Ghost Host Discovery & Reversible retunnel.conf Sync
-let remoteCfg = """
-Host gpu-inner
-    HostName 10.0.8.9
-    User ai
-    Port 2222
-
-Host company
-    HostName 100.124.65.70
-
-Host local-loop
-    HostName 127.0.0.1
-
-Host *
-    ServerAliveInterval 30
-"""
+// 8. Outer Ghost Host Discovery (including CRLF resilience) & Reversible retunnel.conf Sync
+let remoteCfg = "Host gpu-inner\r\n    HostName 10.0.8.9\r\n    User ai\r\n    Port 2222\r\n\r\nHost company\n    HostName 100.124.65.70\n\nHost local-loop\n    HostName 127.0.0.1\n\nHost *\n    ServerAliveInterval 30\n"
 let viaCompany = topo.node(id: "company")!
 let ghosts = RemoteHostDiscovery.parseDiscoveredHosts(
     configText: remoteCfg,
     viaNode: viaCompany,
     existingNodes: [SSHNode.local(), viaCompany]
 )
-expect(ghosts.count == 1 && ghosts[0].alias == "gpu-inner" && ghosts[0].port == 2222 && ghosts[0].user == "ai", "ghost discovery filtering: \(ghosts)")
+expect(ghosts.count == 1 && ghosts[0].alias == "gpu-inner" && ghosts[0].port == 2222 && ghosts[0].user == "ai", "ghost discovery filtering & CRLF strip: \(ghosts)")
 
 let syncDir = URL(fileURLWithPath: "/tmp/rt-sync-test-\(getpid())", isDirectory: true)
 try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
