@@ -2,28 +2,28 @@
 import PackageDescription
 
 let package = Package(
-    name: "Backhop",
+    name: "Retunnel",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .library(name: "BackhopCore", targets: ["BackhopCore"]),
-        .executable(name: "Backhop", targets: ["Backhop"])
+        .library(name: "RetunnelCore", targets: ["RetunnelCore"]),
+        .executable(name: "Retunnel", targets: ["Retunnel"])
     ],
     targets: [
         .target(
-            name: "BackhopCore",
-            path: "Sources/BackhopCore"
+            name: "RetunnelCore",
+            path: "Sources/RetunnelCore"
         ),
         .executableTarget(
-            name: "Backhop",
-            dependencies: ["BackhopCore"],
-            path: "Sources/Backhop"
+            name: "Retunnel",
+            dependencies: ["RetunnelCore"],
+            path: "Sources/Retunnel"
         ),
         .testTarget(
-            name: "BackhopTests",
-            dependencies: ["BackhopCore"],
-            path: "Tests/BackhopTests"
+            name: "RetunnelTests",
+            dependencies: ["RetunnelCore"],
+            path: "Tests/RetunnelTests"
         )
     ]
 )

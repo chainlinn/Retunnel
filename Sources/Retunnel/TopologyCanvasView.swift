@@ -1,6 +1,6 @@
 import AppKit
 import SwiftUI
-import BackhopCore
+import RetunnelCore
 
 private struct PendingDraft: Equatable {
     var consumerId: String
@@ -9,9 +9,13 @@ private struct PendingDraft: Equatable {
 }
 
 struct TopologyCanvasView: View {
-    @ObservedObject var controller: BackhopController
+    @ObservedObject var controller: RetunnelController
+    @ObservedObject var updater: UpdateManager
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var positions: [String: CGPoint] = [:]
+    @State private var pinnedNodeIds = Set<String>()
+    @State private var nodeDragOrigins: [String: CGPoint] = [:]
     @State private var canvasSize: CGSize = CGSize(width: 920, height: 560)
     @State private var selectedSourceId: String?
     @State private var draggingFromId: String?
@@ -25,6 +29,13 @@ struct TopologyCanvasView: View {
     private let nodeHeight: CGFloat = 56
 
     var body: some View {
+        let _ = controller.displayTick
+        let nowMono = ContinuousClock.now
+        let hasConnecting = controller.links.contains {
+            if case .connecting = $0.state { return true }
+            return false
+        }
+
         VStack(spacing: 0) {
             topToolbar
             Divider()
@@ -33,16 +44,19 @@ struct TopologyCanvasView: View {
                     dotGridBackground
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            selectedSourceId = nil
-                            selectedLinkId = nil
-                            pendingDraft = nil
+                            clearTransientSelection()
                         }
 
                     // Layer 1: Existing forward SSH config edges
                     staticEdgesLayer
 
-                    // Layer 2: Active & connecting reverse SSH arcs
-                    reverseArcsLayer
+                    // Layer 2: Active & failed static reverse arcs (zero idle CPU!)
+                    staticReverseArcsLayer(nowMono: nowMono)
+
+                    // Layer 2b: Lightweight animated pulse ONLY while a relay is connecting
+                    if hasConnecting && !reduceMotion {
+                        connectingArcsLayer
+                    }
 
                     // Layer 3: Live elastic drag line while connecting two nodes
                     if let fromId = draggingFromId, let start = positions[fromId], let end = dragPoint {
@@ -59,8 +73,8 @@ struct TopologyCanvasView: View {
                     // Layer 5: Floating active-arc pills (clickable to inspect)
                     ForEach(controller.links) { link in
                         if let from = positions[link.consumerId], let to = positions[link.providerId] {
-                            let mid = arcMidpoint(from: from, to: to, lift: arcLift(for: link))
-                            arcPill(link: link)
+                            let mid = arcMidpoint(from: from, to: to, lift: Self.arcLift)
+                            arcPill(link: link, nowMono: nowMono)
                                 .position(mid)
                         }
                     }
@@ -68,16 +82,14 @@ struct TopologyCanvasView: View {
                     // Bottom floating glass inspector / creation card
                     VStack {
                         Spacer()
-                        bottomOverlay
+                        bottomOverlay(nowMono: nowMono)
                             .padding(.bottom, 16)
                             .padding(.horizontal, 20)
                     }
                 }
                 .coordinateSpace(name: "canvas")
                 .onExitCommand {
-                    selectedSourceId = nil
-                    pendingDraft = nil
-                    selectedLinkId = nil
+                    clearTransientSelection()
                 }
                 .onAppear {
                     canvasSize = geo.size
@@ -87,14 +99,26 @@ struct TopologyCanvasView: View {
                     canvasSize = newSize
                     if positions.isEmpty {
                         recomputeLayout(in: newSize, force: true)
+                    } else {
+                        clampPositions(to: newSize)
                     }
                 }
                 .onChange(of: controller.topology) { _, _ in
+                    clearTransientSelection()
                     recomputeLayout(in: canvasSize, force: false)
                 }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func clearTransientSelection() {
+        selectedSourceId = nil
+        selectedLinkId = nil
+        pendingDraft = nil
+        draggingFromId = nil
+        dragPoint = nil
+        hoveredNodeId = nil
     }
 
     // MARK: - Top Toolbar
@@ -105,7 +129,7 @@ struct TopologyCanvasView: View {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
                     .font(.system(size: 13.5, weight: .semibold))
                     .foregroundStyle(.tint)
-                Text("Backhop")
+                Text("Retunnel")
                     .font(.system(size: 13.5, weight: .semibold))
                 Text("· 纯 SSH 反向借道")
                     .font(.system(size: 12))
@@ -121,16 +145,40 @@ struct TopologyCanvasView: View {
 
             Spacer()
 
+            if let rel = updater.state.availableRelease {
+                Button {
+                    Task {
+                        await updater.downloadAndInstall(release: rel) {
+                            await controller.shutdownAllForQuit()
+                        }
+                    }
+                } label: {
+                    Label("升级 v\(rel.version)", systemImage: "arrow.down.circle.fill")
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+
             Button {
                 controller.probeAllNodes()
             } label: {
-                Label("测延迟", systemImage: "waveform.path.ecg")
-                    .font(.system(size: 11.5))
+                if controller.isProbing {
+                    HStack(spacing: 5) {
+                        ProgressView().controlSize(.mini)
+                        Text("探测中…").font(.system(size: 11.5))
+                    }
+                } else {
+                    Label("测连通", systemImage: "waveform.path.ecg")
+                        .font(.system(size: 11.5))
+                }
             }
+            .disabled(controller.isProbing)
             .buttonStyle(.bordered)
             .controlSize(.small)
 
             Button {
+                pinnedNodeIds.removeAll()
                 controller.reloadConfig()
                 recomputeLayout(in: canvasSize, force: true)
             } label: {
@@ -173,19 +221,17 @@ struct TopologyCanvasView: View {
     private var dotGridBackground: some View {
         Canvas { ctx, size in
             let step: CGFloat = 24
-            let dotColor = Color.primary.opacity(0.085)
+            var dots = Path()
             var y: CGFloat = 12
             while y < size.height {
                 var x: CGFloat = 12
                 while x < size.width {
-                    ctx.fill(
-                        Path(ellipseIn: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8)),
-                        with: .color(dotColor)
-                    )
+                    dots.addEllipse(in: CGRect(x: x - 0.9, y: y - 0.9, width: 1.8, height: 1.8))
                     x += step
                 }
                 y += step
             }
+            ctx.fill(dots, with: .color(Color.primary.opacity(0.085)))
         }
     }
 
@@ -209,43 +255,51 @@ struct TopologyCanvasView: View {
         .allowsHitTesting(false)
     }
 
-    private var reverseArcsLayer: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: controller.activeLinks.isEmpty)) { timeline in
+    private func staticReverseArcsLayer(nowMono: ContinuousClock.Instant) -> some View {
+        Canvas { ctx, _ in
+            for link in controller.links {
+                if case .connecting = link.state, !reduceMotion { continue }
+                guard let from = positions[link.consumerId], let to = positions[link.providerId] else { continue }
+                let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
+                let isSelected = selectedLinkId == link.id
+                let low = link.isLowTTL(at: nowMono)
+                let strokeColor: Color
+                switch link.state {
+                case .active: strokeColor = low ? .orange : .green
+                case .connecting: strokeColor = .blue
+                case .failed: strokeColor = .red
+                case .stopping: strokeColor = .gray
+                }
+
+                if link.state == .active {
+                    ctx.stroke(
+                        path,
+                        with: .color(strokeColor.opacity(isSelected ? 0.28 : 0.16)),
+                        style: StrokeStyle(lineWidth: isSelected ? 7.5 : 5.5, lineCap: .round)
+                    )
+                }
+
+                let style: StrokeStyle = link.state == .active
+                    ? StrokeStyle(lineWidth: isSelected ? 2.6 : 2.1, lineCap: .round)
+                    : StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [5, 5])
+                ctx.stroke(path, with: .color(strokeColor.opacity(isSelected ? 1.0 : 0.88)), style: style)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var connectingArcsLayer: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 20.0)) { timeline in
             let phase = -CGFloat(timeline.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 10.0) * 28.0)
             Canvas { ctx, _ in
                 for link in controller.links {
+                    guard case .connecting = link.state else { continue }
                     guard let from = positions[link.consumerId], let to = positions[link.providerId] else { continue }
-                    let lift = arcLift(for: link)
-                    let path = curvedArcPath(from: from, to: to, lift: lift)
-                    let isSelected = selectedLinkId == link.id
-                    let low = link.isLowTTL(at: controller.now)
-                    let strokeColor: Color
-                    switch link.state {
-                    case .active: strokeColor = low ? .orange : .green
-                    case .connecting: strokeColor = .blue
-                    case .failed: strokeColor = .red
-                    case .stopping: strokeColor = .gray
-                    }
-
-                    // Soft glow under active arc
-                    if link.state == .active {
-                        ctx.stroke(
-                            path,
-                            with: .color(strokeColor.opacity(isSelected ? 0.28 : 0.16)),
-                            style: StrokeStyle(lineWidth: isSelected ? 7.5 : 5.5, lineCap: .round)
-                        )
-                    }
-
-                    let dash: [CGFloat] = link.state == .active ? [8, 6] : [4, 5]
+                    let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
                     ctx.stroke(
                         path,
-                        with: .color(strokeColor.opacity(isSelected ? 1.0 : 0.88)),
-                        style: StrokeStyle(
-                            lineWidth: isSelected ? 2.6 : 2.1,
-                            lineCap: .round,
-                            dash: dash,
-                            dashPhase: link.state.isLive ? phase : 0
-                        )
+                        with: .color(Color.blue.opacity(0.88)),
+                        style: StrokeStyle(lineWidth: 2.2, lineCap: .round, dash: [6, 5], dashPhase: phase)
                     )
                 }
             }
@@ -255,7 +309,7 @@ struct TopologyCanvasView: View {
 
     private func liveDragArc(from: CGPoint, to: CGPoint) -> some View {
         Canvas { ctx, _ in
-            let path = curvedArcPath(from: from, to: to, lift: -36)
+            let path = curvedArcPath(from: from, to: to, lift: Self.arcLift)
             ctx.stroke(
                 path,
                 with: .color(Color.accentColor.opacity(0.85)),
@@ -309,15 +363,24 @@ struct TopologyCanvasView: View {
                     )
             )
             .shadow(color: Color.black.opacity(0.08), radius: 8, y: 3)
+            .help(nodeTooltip(node: node, probe: probe))
             .onTapGesture {
                 handleNodeTap(node)
             }
             .gesture(
-                DragGesture(minimumDistance: 6)
+                DragGesture(minimumDistance: 6, coordinateSpace: .named("canvas"))
                     .onChanged { value in
-                        let nx = min(max(nodeWidth / 2 + 16, pos.x + value.translation.width), max(nodeWidth + 40, canvasSize.width - nodeWidth / 2 - 16))
-                        let ny = min(max(nodeHeight / 2 + 16, pos.y + value.translation.height), max(nodeHeight + 40, canvasSize.height - nodeHeight / 2 - 80))
+                        let origin = nodeDragOrigins[node.id] ?? pos
+                        if nodeDragOrigins[node.id] == nil {
+                            nodeDragOrigins[node.id] = origin
+                        }
+                        let nx = min(max(nodeWidth / 2 + 16, origin.x + value.translation.width), max(nodeWidth + 40, canvasSize.width - nodeWidth / 2 - 16))
+                        let ny = min(max(nodeHeight / 2 + 16, origin.y + value.translation.height), max(nodeHeight + 40, canvasSize.height - nodeHeight / 2 - 84))
                         positions[node.id] = CGPoint(x: nx, y: ny)
+                        pinnedNodeIds.insert(node.id)
+                    }
+                    .onEnded { _ in
+                        nodeDragOrigins.removeValue(forKey: node.id)
                     }
             )
 
@@ -335,6 +398,7 @@ struct TopologyCanvasView: View {
                     .gesture(
                         DragGesture(minimumDistance: 2, coordinateSpace: .named("canvas"))
                             .onChanged { value in
+                                selectedSourceId = nil
                                 draggingFromId = node.id
                                 dragPoint = value.location
                                 hoveredNodeId = hitTestNode(at: value.location, excluding: node.id)
@@ -352,6 +416,16 @@ struct TopologyCanvasView: View {
             }
         }
         .position(pos)
+    }
+
+    private func nodeTooltip(node: SSHNode, probe: NodeProbeState) -> String {
+        if case .unreachable(let reason) = probe {
+            return "\(node.displayName) · 不可达：\(reason)"
+        }
+        if case .reachable(let ms) = probe {
+            return "\(node.displayName) · SSH 握手耗时 \(ms)ms"
+        }
+        return node.isLocal ? "本机（\(node.effectiveUser)@localhost）" : "\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）"
     }
 
     @ViewBuilder
@@ -375,8 +449,8 @@ struct TopologyCanvasView: View {
     }
 
     @ViewBuilder
-    private func arcPill(link: RelayLink) -> some View {
-        let low = link.isLowTTL(at: controller.now)
+    private func arcPill(link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
+        let low = link.isLowTTL(at: nowMono)
         let isSelected = selectedLinkId == link.id
         let tint: Color = {
             switch link.state {
@@ -395,7 +469,7 @@ struct TopologyCanvasView: View {
             HStack(spacing: 5) {
                 Circle().fill(tint).frame(width: 6, height: 6)
                 if let port = link.remotePort, link.state == .active {
-                    Text(":\(port) · \(link.formattedRemaining(at: controller.now))")
+                    Text(":\(port) · \(link.formattedRemaining(at: nowMono))")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 } else if case .connecting = link.state {
                     Text("连接中…")
@@ -420,10 +494,10 @@ struct TopologyCanvasView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Bottom Floating Sheet (Draft Creation or Active Link Inspector)
+    // MARK: - Bottom Floating Sheet
 
     @ViewBuilder
-    private var bottomOverlay: some View {
+    private func bottomOverlay(nowMono: ContinuousClock.Instant) -> some View {
         if let draft = pendingDraft,
            let consumer = controller.topology.node(id: draft.consumerId),
            let provider = controller.topology.node(id: draft.providerId) {
@@ -444,7 +518,7 @@ struct TopologyCanvasView: View {
                     }
                     .font(.system(size: 12.5))
 
-                    Text("仅在 \(consumer.displayName) 监听 127.0.0.1 临时端口 · 到期自动回收 · 0 残留")
+                    Text("请求在 \(consumer.displayName) 绑定 127.0.0.1 临时端口（受远端 GatewayPorts 策略约束）· 0 残留")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -502,9 +576,9 @@ struct TopologyCanvasView: View {
                         Text("\(link.consumerName) ⇢ \(link.providerName)")
                             .font(.system(size: 12.5, weight: .semibold))
                         if link.state == .active {
-                            Text("剩余 \(link.formattedRemaining(at: controller.now))")
+                            Text("剩余 \(link.formattedRemaining(at: nowMono))")
                                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundStyle(link.isLowTTL(at: controller.now) ? .orange : .green)
+                                .foregroundStyle(link.isLowTTL(at: nowMono) ? .orange : .green)
                         }
                     }
                     if case .failed(let reason) = link.state {
@@ -546,11 +620,12 @@ struct TopologyCanvasView: View {
                 }
 
                 if case .failed = link.state {
-                    Button("重试") {
+                    Button("重试 (\(link.requestedTTL.label))") {
                         let cid = link.consumerId
                         let pid = link.providerId
+                        let ttl = link.requestedTTL
                         selectedLinkId = nil
-                        controller.createRelay(consumerId: cid, providerId: pid, ttl: .min30)
+                        controller.createRelay(consumerId: cid, providerId: pid, ttl: ttl)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -591,10 +666,9 @@ struct TopologyCanvasView: View {
                 selectedSourceId = nil
                 return
             }
-            // If user clicked This Mac first then a remote node, interpret as remote -> This Mac seamlessly!
-            if srcId == "local" && !node.isLocal {
+            if srcId == SSHNode.localNodeID && !node.isLocal {
                 selectedSourceId = nil
-                openDraft(consumerId: node.id, providerId: "local")
+                openDraft(consumerId: node.id, providerId: SSHNode.localNodeID)
             } else {
                 selectedSourceId = nil
                 openDraft(consumerId: srcId, providerId: node.id)
@@ -607,17 +681,18 @@ struct TopologyCanvasView: View {
 
     private func openDraft(consumerId: String, providerId: String) {
         guard consumerId != providerId else { return }
+        selectedSourceId = nil
         selectedLinkId = nil
-        if consumerId == "local" {
-            // Seamlessly normalize so consumer is always a remote node
-            pendingDraft = PendingDraft(consumerId: providerId, providerId: "local", ttl: .min30)
+        if consumerId == SSHNode.localNodeID {
+            pendingDraft = PendingDraft(consumerId: providerId, providerId: SSHNode.localNodeID, ttl: .min30)
         } else {
             pendingDraft = PendingDraft(consumerId: consumerId, providerId: providerId, ttl: .min30)
         }
     }
 
+    /// Hit-test in reverse declaration order so topmost rendered card wins when cards overlap.
     private func hitTestNode(at pt: CGPoint, excluding: String) -> String? {
-        for node in controller.topology.nodes where node.id != excluding {
+        for node in controller.topology.nodes.reversed() where node.id != excluding {
             guard let pos = positions[node.id] else { continue }
             let rect = CGRect(
                 x: pos.x - nodeWidth / 2 - 8,
@@ -632,10 +707,8 @@ struct TopologyCanvasView: View {
         return nil
     }
 
-    private func arcLift(for link: RelayLink) -> CGFloat {
-        // Slightly separate opposing arcs (B->C vs C->B) so they never overlap
-        link.consumerId < link.providerId ? -54 : 54
-    }
+    /// Constant positive signed lift with per-direction normal ensures A->B and B->A always bow to opposite sides!
+    private static let arcLift: CGFloat = 52
 
     private func curvedArcPath(from: CGPoint, to: CGPoint, lift: CGFloat) -> Path {
         var path = Path()
@@ -657,26 +730,40 @@ struct TopologyCanvasView: View {
 
     private func arcMidpoint(from: CGPoint, to: CGPoint, lift: CGFloat) -> CGPoint {
         let c = arcControlPoint(from: from, to: to, lift: lift)
-        // Quadratic Bezier at t = 0.5
         return CGPoint(
             x: 0.25 * from.x + 0.5 * c.x + 0.25 * to.x,
             y: 0.25 * from.y + 0.5 * c.y + 0.25 * to.y
         )
     }
 
+    private func clampPositions(to size: CGSize) {
+        let minX = nodeWidth / 2 + 16
+        let maxX = max(minX, size.width - nodeWidth / 2 - 16)
+        let minY = nodeHeight / 2 + 16
+        let maxY = max(minY, size.height - nodeHeight / 2 - 84)
+        for (k, pt) in positions {
+            positions[k] = CGPoint(
+                x: min(max(minX, pt.x), maxX),
+                y: min(max(minY, pt.y), maxY)
+            )
+        }
+    }
+
     private func recomputeLayout(in size: CGSize, force: Bool) {
         let nodes = controller.topology.nodes
         guard !nodes.isEmpty else { return }
 
-        // BFS depth from "local" along staticEdges
+        let localID = SSHNode.localNodeID
         var childrenByParent: [String: [String]] = [:]
         for e in controller.topology.staticEdges {
             childrenByParent[e.from, default: []].append(e.to)
         }
-        var depth: [String: Int] = ["local": 0]
-        var queue = ["local"]
-        while !queue.isEmpty {
-            let cur = queue.removeFirst()
+        var depth: [String: Int] = [localID: 0]
+        var queue = [localID]
+        var head = 0
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
             let d = depth[cur] ?? 0
             for nxt in childrenByParent[cur] ?? [] where depth[nxt] == nil {
                 depth[nxt] = d + 1
@@ -693,9 +780,9 @@ struct TopologyCanvasView: View {
             byLayer[depth[n.id] ?? 1, default: []].append(n)
         }
 
-        let padX: CGFloat = 110
-        let padTop: CGFloat = 68
-        let padBottom: CGFloat = 110
+        let padX: CGFloat = 112
+        let padTop: CGFloat = 64
+        let padBottom: CGFloat = 108
         let usableW = max(360, size.width - padX * 2)
         let usableH = max(240, size.height - padTop - padBottom)
 
@@ -706,7 +793,9 @@ struct TopologyCanvasView: View {
             let x = padX + (maxDepth > 0 ? usableW * CGFloat(layer) / CGFloat(maxDepth) : 0)
             let count = group.count
             for (idx, node) in group.enumerated() {
-                if !force && next[node.id] != nil { continue }
+                if !force && pinnedNodeIds.contains(node.id), next[node.id] != nil {
+                    continue
+                }
                 let y: CGFloat
                 if count == 1 {
                     y = padTop + usableH * 0.48
@@ -716,14 +805,15 @@ struct TopologyCanvasView: View {
                 next[node.id] = CGPoint(x: x, y: y)
             }
         }
-        // Prune removed nodes
         let liveIds = Set(nodes.map(\.id))
         positions = next.filter { liveIds.contains($0.key) }
+        clampPositions(to: size)
     }
 
     private func copy(_ value: String, tag: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        let ok = NSPasteboard.general.setString(value, forType: .string)
+        guard ok else { return }
         copiedTag = tag
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             if copiedTag == tag { copiedTag = nil }

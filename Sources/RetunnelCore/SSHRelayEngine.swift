@@ -1,0 +1,878 @@
+import AppKit
+import Darwin
+import Foundation
+
+public enum RelayErrorClassifier {
+    public static func classify(stderr: String, fallback: String = "反向通道建立失败") -> String {
+        let raw = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = raw.lowercased()
+        if low.contains("remote port forwarding failed") || low.contains("forwarding is disabled") {
+            return "远端拒绝开启反向端口转发（可能受 sshd AllowTcpForwarding/PermitListen 限制）"
+        }
+        if low.contains("administratively prohibited") {
+            return "转发被远端策略拒绝（AllowTcpForwarding / PermitOpen）"
+        }
+        if low.contains("permission denied") || low.contains("no more authentication methods") {
+            return "SSH 认证失败，请确认 ssh-agent 已加载密钥且支持免交互登录"
+        }
+        if low.contains("host key verification failed") {
+            return "主机指纹未信任，请先在终端手动 ssh 登录一次确认指纹"
+        }
+        if low.contains("could not resolve hostname") || low.contains("nodename nor servname") {
+            return "无法解析主机地址，请检查网络或 ~/.ssh/config"
+        }
+        if low.contains("timed out") {
+            return "SSH 连接超时，请检查网络或跳板机状态"
+        }
+        if low.contains("connection refused") {
+            return "目标拒绝连接（请确认 sshd 正在运行）"
+        }
+        if low.contains("address already in use") {
+            return "端口或本地桥接 Socket 已被占用，请重试"
+        }
+        let meaningful = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.lowercased().hasPrefix("warning:") }
+        if let last = meaningful.last {
+            return String(last.prefix(100))
+        }
+        if let first = raw.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespaces) }).first(where: { !$0.isEmpty }) {
+            return String(first.prefix(100))
+        }
+        return fallback
+    }
+
+    public static func parseAllocatedRemotePort(from text: String, expectedTarget: String? = nil) -> Int? {
+        guard let regex = try? NSRegularExpression(pattern: #"^Allocated port (\d+) for remote forward to (.+)$"#) else {
+            return nil
+        }
+        for rawLine in text.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            guard let match = regex.firstMatch(in: line, range: range),
+                  match.numberOfRanges >= 3,
+                  let portRange = Range(match.range(at: 1), in: line),
+                  let targetRange = Range(match.range(at: 2), in: line),
+                  let port = Int(line[portRange]),
+                  port > 0, port <= 65535 else {
+                continue
+            }
+            if let expected = expectedTarget, !expected.isEmpty {
+                let targetText = String(line[targetRange]).trimmingCharacters(in: .whitespaces)
+                if !targetText.contains(expected) {
+                    continue
+                }
+            }
+            return port
+        }
+        return nil
+    }
+}
+
+public enum LocalSocketHelper {
+    public static func bridgeSocketDirectory() throws -> URL {
+        let dir = URL(fileURLWithPath: "/tmp", isDirectory: true)
+            .appendingPathComponent("rt-\(getuid())", isDirectory: true)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        }
+        return dir
+    }
+
+    public static func makeBridgeSocketPath(linkId: String) throws -> String {
+        let dir = try bridgeSocketDirectory()
+        let short = String(linkId.prefix(12))
+        let path = dir.appendingPathComponent("b-\(short).sock").path
+        unlink(path)
+        return path
+    }
+
+    public static func removeSocket(at path: String?) {
+        guard let path, !path.isEmpty else { return }
+        unlink(path)
+    }
+
+    public static func isUnixSocketConnectable(_ path: String) -> Bool {
+        let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+        let bytes = Array(path.utf8)
+        guard bytes.count < maxLen else { return false }
+        withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+            for (i, b) in bytes.enumerated() {
+                rawBuf[i] = b
+            }
+            rawBuf[bytes.count] = 0
+        }
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        return res == 0
+    }
+
+    public static func isLoopbackPortOpen(_ port: Int, timeoutMs: Int32 = 250) -> Bool {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let res = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if res == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
+
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let pollRes = Darwin.poll(&pfd, 1, timeoutMs)
+        guard pollRes > 0 else { return false }
+
+        var soErr: Int32 = 0
+        var errLen = socklen_t(MemoryLayout<Int32>.size)
+        if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &errLen) == 0 {
+            return soErr == 0
+        }
+        return false
+    }
+}
+
+private final class ActiveProcessGroup: @unchecked Sendable {
+    let token = UUID()
+    private let lock = NSLock()
+    private var processes: [Process] = []
+    private var bridgeSocketPath: String?
+    private var cancelled = false
+
+    func setBridgeSocket(_ path: String) {
+        lock.lock()
+        bridgeSocketPath = path
+        let isAlreadyCancelled = cancelled
+        lock.unlock()
+        if isAlreadyCancelled {
+            LocalSocketHelper.removeSocket(at: path)
+        }
+    }
+
+    /// Atomically checks cancellation before launching so no child can escape teardown.
+    func launchAndRegister(_ proc: Process) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if cancelled { return false }
+        try proc.run()
+        processes.append(proc)
+        return true
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cancelled
+    }
+
+    func terminateAndWait(graceSeconds: Double = 0.4) {
+        lock.lock()
+        cancelled = true
+        let list = processes
+        let sock = bridgeSocketPath
+        bridgeSocketPath = nil
+        lock.unlock()
+
+        for p in list where p.isRunning {
+            p.terminate()
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(graceSeconds))
+        for p in list {
+            while p.isRunning && ContinuousClock.now < deadline {
+                usleep(20_000)
+            }
+            if p.isRunning {
+                kill(p.processIdentifier, SIGKILL)
+                let killDeadline = ContinuousClock.now.advanced(by: .milliseconds(250))
+                while p.isRunning && ContinuousClock.now < killDeadline {
+                    usleep(15_000)
+                }
+            }
+        }
+        LocalSocketHelper.removeSocket(at: sock)
+
+        lock.lock()
+        processes.removeAll()
+        lock.unlock()
+    }
+}
+
+/// Raw-byte collector so split UTF-8 multibyte sequences never drop diagnostic lines.
+private final class StderrCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var raw = Data()
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        raw.append(data)
+        if raw.count > 24_576 {
+            raw = Data(raw.suffix(16_384))
+        }
+    }
+
+    func snapshot() -> String {
+        lock.lock()
+        let copy = raw
+        lock.unlock()
+        return String(decoding: copy, as: UTF8.self)
+    }
+}
+
+public struct MenuBarSummary: Equatable, Sendable {
+    public let count: Int
+    public let shortestText: String
+    public let isLow: Bool
+}
+
+@MainActor
+public final class RetunnelController: ObservableObject {
+    @Published public private(set) var topology: SSHTopology
+    @Published public private(set) var links: [RelayLink] = []
+    @Published public private(set) var probeStates: [String: NodeProbeState] = [:]
+    @Published public private(set) var menuBarSummary: MenuBarSummary?
+    @Published public private(set) var displayTick: Int = 0
+    @Published public private(set) var isProbing: Bool = false
+    @Published public var lastNotice: String?
+
+    private var activeGroups: [String: ActiveProcessGroup] = [:]
+    private var stoppingGroups: [UUID: ActiveProcessGroup] = [:]
+    private var activeProbeGroup: ActiveProcessGroup?
+    private var probeGeneration: Int = 0
+    private var ticker: Timer?
+    private var wakeObserver: NSObjectProtocol?
+    private let configURL: URL
+
+    public init(configURL: URL = SSHConfigParser.defaultConfigURL) {
+        self.configURL = configURL
+        self.topology = SSHConfigParser.loadTopology(from: configURL)
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.enforceDeadlinesAndRefreshSummary()
+            }
+        }
+    }
+
+    deinit {
+        ticker?.invalidate()
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+        }
+    }
+
+    public var activeLinks: [RelayLink] {
+        links.filter { $0.state.isLive }
+    }
+
+    public func reloadConfig() {
+        cancelProbes()
+        probeStates.removeAll()
+        let url = configURL
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let loaded = SSHConfigParser.loadTopology(from: url)
+            await MainActor.run { [weak self] in
+                self?.topology = loaded
+            }
+        }
+    }
+
+    private func syncTimerState() {
+        let needsTimer = links.contains { $0.state.isLive }
+        if needsTimer && ticker == nil {
+            let t = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.enforceDeadlinesAndRefreshSummary()
+                }
+            }
+            t.tolerance = 0.2
+            RunLoop.main.add(t, forMode: .common)
+            ticker = t
+        } else if !needsTimer, let t = ticker {
+            t.invalidate()
+            ticker = nil
+        }
+        refreshMenuBarSummaryOnlyIfChanged()
+    }
+
+    private func refreshMenuBarSummaryOnlyIfChanged() {
+        let nowMono = ContinuousClock.now
+        let live = activeLinks
+        let next: MenuBarSummary?
+        if let soonest = live.min(by: { $0.deadline < $1.deadline }) {
+            next = MenuBarSummary(
+                count: live.count,
+                shortestText: soonest.formattedRemaining(at: nowMono),
+                isLow: soonest.isLowTTL(at: nowMono)
+            )
+        } else {
+            next = nil
+        }
+        if menuBarSummary != next {
+            menuBarSummary = next
+        }
+    }
+
+    public func enforceDeadlinesAndRefreshSummary() {
+        let nowMono = ContinuousClock.now
+        var expiredIds: [(String, String, String)] = []
+        for link in links where link.state.isLive {
+            if link.deadline <= nowMono {
+                expiredIds.append((link.id, link.consumerName, link.providerName))
+            }
+        }
+        for (id, cName, pName) in expiredIds {
+            disconnect(linkId: id)
+            lastNotice = "\(cName) ⇢ \(pName) 已到期自动断开"
+        }
+        if !activeLinks.isEmpty {
+            displayTick &+= 1
+        }
+        syncTimerState()
+    }
+
+    /// Create a zero-intrusion reverse SSH relay so `consumer` can SSH directly into `provider`.
+    public func createRelay(consumerId: String, providerId: String, ttl: RelayTTL) {
+        guard consumerId != providerId else {
+            lastNotice = "不能把节点连向自己"
+            return
+        }
+        guard let consumer = topology.node(id: consumerId),
+              let provider = topology.node(id: providerId) else {
+            lastNotice = "节点不存在，请刷新 ~/.ssh/config"
+            return
+        }
+        guard !consumer.isLocal else {
+            lastNotice = "本机已可直接正向 ssh \(provider.alias)，无需反向借道"
+            return
+        }
+        guard !consumer.alias.hasPrefix("-"), (provider.isLocal || !provider.alias.hasPrefix("-")) else {
+            lastNotice = "SSH 别名格式不合法"
+            return
+        }
+        if links.contains(where: { $0.consumerId == consumerId && $0.providerId == providerId && $0.state.isLive }) {
+            lastNotice = "\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道"
+            return
+        }
+
+        // Clean prior failed entry for the same pair
+        links.removeAll { $0.consumerId == consumerId && $0.providerId == providerId && !$0.state.isLive }
+
+        let linkId = UUID().uuidString.lowercased()
+        let nowDate = Date()
+        let nowMono = ContinuousClock.now
+        let link = RelayLink(
+            id: linkId,
+            consumerId: consumer.id,
+            consumerName: consumer.displayName,
+            providerId: provider.id,
+            providerName: provider.displayName,
+            providerUser: provider.effectiveUser,
+            providerPort: provider.port,
+            requestedTTL: ttl,
+            createdAt: nowDate,
+            expiresAt: nowDate.addingTimeInterval(ttl.seconds),
+            deadline: nowMono.advanced(by: .seconds(ttl.seconds)),
+            state: .connecting(stage: provider.isLocal ? "正在开启本机回环隧道…" : "正在桥接 \(provider.displayName)…")
+        )
+        links.insert(link, at: 0)
+
+        let group = ActiveProcessGroup()
+        activeGroups[linkId] = group
+        syncTimerState()
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await Self.runRelaySetup(
+                controller: self,
+                linkId: linkId,
+                consumer: consumer,
+                provider: provider,
+                group: group
+            )
+        }
+    }
+
+    public func extend(linkId: String, by seconds: TimeInterval = 1800) {
+        guard let idx = links.firstIndex(where: { $0.id == linkId }), links[idx].state == .active else { return }
+        let baseMono = max(ContinuousClock.now, links[idx].deadline)
+        links[idx].deadline = baseMono.advanced(by: .seconds(seconds))
+        links[idx].expiresAt = max(Date(), links[idx].expiresAt).addingTimeInterval(seconds)
+        lastNotice = "已为 \(links[idx].consumerName) ⇢ \(links[idx].providerName) 续期 30 分钟"
+        refreshMenuBarSummaryOnlyIfChanged()
+    }
+
+    public func disconnect(linkId: String) {
+        if let idx = links.firstIndex(where: { $0.id == linkId }) {
+            links[idx].state = .stopping
+        }
+        if let group = activeGroups.removeValue(forKey: linkId) {
+            let token = group.token
+            stoppingGroups[token] = group
+            Task.detached(priority: .userInitiated) { [weak self] in
+                group.terminateAndWait()
+                await MainActor.run { [weak self] in
+                    _ = self?.stoppingGroups.removeValue(forKey: token)
+                }
+            }
+        }
+        links.removeAll { $0.id == linkId }
+        syncTimerState()
+    }
+
+    public func dismissFailed(linkId: String) {
+        links.removeAll { $0.id == linkId && !$0.state.isLive }
+        syncTimerState()
+    }
+
+    public func killAll() {
+        cancelProbes()
+        let groupsToStop = Array(activeGroups.values) + Array(stoppingGroups.values)
+        activeGroups.removeAll()
+        links.removeAll()
+        syncTimerState()
+        for g in groupsToStop {
+            stoppingGroups[g.token] = g
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await withTaskGroup(of: Void.self) { tg in
+                for g in groupsToStop {
+                    tg.addTask { g.terminateAndWait() }
+                }
+            }
+            await MainActor.run { [weak self] in
+                for g in groupsToStop {
+                    self?.stoppingGroups.removeValue(forKey: g.token)
+                }
+            }
+        }
+    }
+
+    /// Bounded async shutdown barrier for `applicationShouldTerminate` (never blocks main actor).
+    public func shutdownAllForQuit() async {
+        ticker?.invalidate()
+        ticker = nil
+        cancelProbes()
+        let all = Array(activeGroups.values) + Array(stoppingGroups.values)
+        activeGroups.removeAll()
+        links.removeAll()
+        menuBarSummary = nil
+        await withTaskGroup(of: Void.self) { tg in
+            for g in all {
+                tg.addTask {
+                    g.terminateAndWait(graceSeconds: 0.35)
+                }
+            }
+        }
+        stoppingGroups.removeAll()
+    }
+
+    // MARK: - Bounded, Deadlock-Free Node Probing
+
+    public func cancelProbes() {
+        probeGeneration &+= 1
+        if let g = activeProbeGroup {
+            activeProbeGroup = nil
+            stoppingGroups[g.token] = g
+            Task.detached(priority: .utility) { [weak self] in
+                g.terminateAndWait(graceSeconds: 0.25)
+                await MainActor.run { [weak self] in
+                    _ = self?.stoppingGroups.removeValue(forKey: g.token)
+                }
+            }
+        }
+        isProbing = false
+    }
+
+    public func probeAllNodes() {
+        guard !isProbing else { return }
+        let targets = topology.nodes.filter { !$0.isLocal && !$0.alias.hasPrefix("-") }
+        guard !targets.isEmpty else { return }
+
+        probeGeneration &+= 1
+        let gen = probeGeneration
+        isProbing = true
+        for n in targets {
+            probeStates[n.id] = .probing
+        }
+
+        let probeGroup = ActiveProcessGroup()
+        activeProbeGroup = probeGroup
+
+        Task.detached(priority: .utility) { [weak self] in
+            // Bounded concurrency (max 4 simultaneous probes)
+            let maxConcurrent = 4
+            var nextIdx = 0
+            await withTaskGroup(of: (String, NodeProbeState).self) { tg in
+                while nextIdx < min(maxConcurrent, targets.count) {
+                    let node = targets[nextIdx]
+                    nextIdx += 1
+                    tg.addTask {
+                        let res = await Self.probeSingleNode(alias: node.alias, group: probeGroup)
+                        return (node.id, res)
+                    }
+                }
+                for await (id, state) in tg {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.probeGeneration == gen else { return }
+                        self.probeStates[id] = state
+                    }
+                    if !probeGroup.isCancelled && nextIdx < targets.count {
+                        let node = targets[nextIdx]
+                        nextIdx += 1
+                        tg.addTask {
+                            let res = await Self.probeSingleNode(alias: node.alias, group: probeGroup)
+                            return (node.id, res)
+                        }
+                    }
+                }
+            }
+            await MainActor.run { [weak self] in
+                guard let self, self.probeGeneration == gen else { return }
+                self.isProbing = false
+                if self.activeProbeGroup?.token == probeGroup.token {
+                    self.activeProbeGroup = nil
+                }
+            }
+        }
+    }
+
+    // MARK: - Pure OpenSSH Worker (Nonisolated)
+
+    private nonisolated static func baseSSHArgs() -> [String] {
+        [
+            "-N",
+            "-T",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=10",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=10",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ForkAfterAuthentication=no",
+            "-o", "Tunnel=no",
+            "-o", "LogLevel=INFO"
+        ]
+    }
+
+    private nonisolated static func probeSingleNode(alias: String, group: ActiveProcessGroup) async -> NodeProbeState {
+        let start = ContinuousClock.now
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=4",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "Tunnel=no",
+            "-o", "ForkAfterAuthentication=no",
+            "-o", "NumberOfPasswordPrompts=0",
+            "--",
+            alias,
+            "exit 0"
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        let collector = StderrCollector()
+        proc.standardError = errPipe
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            collector.append(data)
+        }
+
+        do {
+            let launched = try group.launchAndRegister(proc)
+            guard launched else {
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return .unknown
+            }
+        } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .unreachable(error.localizedDescription)
+        }
+
+        // Whole-operation deadline (6s) with concurrent stderr drain (never deadlocks)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while proc.isRunning && ContinuousClock.now < deadline {
+            if group.isCancelled {
+                proc.terminate()
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return .unknown
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .unreachable("连接超时")
+        }
+
+        // Brief drain window for trailing stderr bytes
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        errPipe.fileHandleForReading.readabilityHandler = nil
+
+        if proc.terminationStatus == 0 {
+            let dur = start.duration(to: .now)
+            let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
+            return .reachable(rttMs: ms)
+        }
+        return .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "无法连通"))
+    }
+
+    private nonisolated static func runRelaySetup(
+        controller: RetunnelController?,
+        linkId: String,
+        consumer: SSHNode,
+        provider: SSHNode,
+        group: ActiveProcessGroup
+    ) async {
+        func fail(_ message: String) async {
+            group.terminateAndWait(graceSeconds: 0.3)
+            await MainActor.run { [weak controller] in
+                guard let controller else { return }
+                guard controller.activeGroups[linkId]?.token == group.token else { return }
+                controller.activeGroups.removeValue(forKey: linkId)
+                if let idx = controller.links.firstIndex(where: { $0.id == linkId }), controller.links[idx].state.isLive {
+                    controller.links[idx].state = .failed(message)
+                }
+                controller.syncTimerState()
+            }
+        }
+
+        let forwardTargetSpec: String
+        let expectedTargetHint: String
+
+        if provider.isLocal {
+            guard LocalSocketHelper.isLoopbackPortOpen(22, timeoutMs: 300) else {
+                await fail("本机尚未开启「远程登录 (SSH)」，请在 系统设置 → 通用 → 共享 → 远程登录 打开")
+                return
+            }
+            forwardTargetSpec = "127.0.0.1:22"
+            expectedTargetHint = "127.0.0.1:22"
+        } else {
+            // Leg 1: Pull provider's SSHD onto a private 0700 Unix socket on This Mac
+            let sockPath: String
+            do {
+                sockPath = try LocalSocketHelper.makeBridgeSocketPath(linkId: linkId)
+            } catch {
+                await fail(error.localizedDescription)
+                return
+            }
+            group.setBridgeSocket(sockPath)
+
+            let leg1 = Process()
+            leg1.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            leg1.arguments = baseSSHArgs() + [
+                "-L", "\(sockPath):127.0.0.1:\(provider.port)",
+                "--",
+                provider.alias
+            ]
+            leg1.standardInput = FileHandle.nullDevice
+            leg1.standardOutput = FileHandle.nullDevice
+            let leg1ErrPipe = Pipe()
+            let leg1Collector = StderrCollector()
+            leg1.standardError = leg1ErrPipe
+            leg1ErrPipe.fileHandleForReading.readabilityHandler = { fh in
+                let d = fh.availableData
+                if d.isEmpty {
+                    fh.readabilityHandler = nil
+                    return
+                }
+                leg1Collector.append(d)
+            }
+
+            leg1.terminationHandler = { [weak controller] _ in
+                leg1ErrPipe.fileHandleForReading.readabilityHandler = nil
+                guard !group.isCancelled else { return }
+                let msg = RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: "\(provider.displayName) 桥接中断")
+                Task { @MainActor in
+                    guard let controller else { return }
+                    guard controller.activeGroups[linkId]?.token == group.token else { return }
+                    controller.activeGroups.removeValue(forKey: linkId)
+                    controller.stoppingGroups[group.token] = group
+                    if let idx = controller.links.firstIndex(where: { $0.id == linkId }), controller.links[idx].state.isLive {
+                        controller.links[idx].state = .failed(msg)
+                    }
+                    controller.syncTimerState()
+                    Task.detached(priority: .userInitiated) { [weak controller] in
+                        group.terminateAndWait()
+                        await MainActor.run { [weak controller] in
+                            _ = controller?.stoppingGroups.removeValue(forKey: group.token)
+                        }
+                    }
+                }
+            }
+
+            do {
+                let launched = try group.launchAndRegister(leg1)
+                guard launched else { return }
+            } catch {
+                await fail("无法启动到 \(provider.displayName) 的 SSH：\(error.localizedDescription)")
+                return
+            }
+
+            // Wait up to 11s (monotonic) for private Unix bridge socket to open
+            let leg1Deadline = ContinuousClock.now.advanced(by: .seconds(11))
+            var ready = false
+            while ContinuousClock.now < leg1Deadline {
+                if group.isCancelled { return }
+                if !leg1.isRunning {
+                    try? await Task.sleep(nanoseconds: 40_000_000)
+                    await fail(RelayErrorClassifier.classify(stderr: leg1Collector.snapshot(), fallback: "连接 \(provider.displayName) 失败"))
+                    return
+                }
+                if LocalSocketHelper.isUnixSocketConnectable(sockPath) {
+                    ready = true
+                    break
+                }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard ready else {
+                await fail("连接 \(provider.displayName) 超时，请检查网络或认证状态")
+                return
+            }
+            forwardTargetSpec = sockPath
+            expectedTargetHint = sockPath
+            await MainActor.run { [weak controller] in
+                guard let controller, controller.activeGroups[linkId]?.token == group.token else { return }
+                if let idx = controller.links.firstIndex(where: { $0.id == linkId }),
+                   case .connecting = controller.links[idx].state {
+                    controller.links[idx].localBridgeSocket = sockPath
+                    controller.links[idx].state = .connecting(stage: "正在向 \(consumer.displayName) 投射反向端口…")
+                }
+            }
+        }
+
+        // Guard cancellation between legs before launching Leg 2
+        if group.isCancelled { return }
+
+        // Leg 2: Open ephemeral `-R 127.0.0.1:0:<target>` on consumer
+        let leg2 = Process()
+        leg2.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        leg2.arguments = baseSSHArgs() + [
+            "-R", "127.0.0.1:0:\(forwardTargetSpec)",
+            "--",
+            consumer.alias
+        ]
+        leg2.standardInput = FileHandle.nullDevice
+        leg2.standardOutput = FileHandle.nullDevice
+        let leg2ErrPipe = Pipe()
+        let leg2Collector = StderrCollector()
+        leg2.standardError = leg2ErrPipe
+        leg2ErrPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if d.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            leg2Collector.append(d)
+        }
+
+        leg2.terminationHandler = { [weak controller] _ in
+            leg2ErrPipe.fileHandleForReading.readabilityHandler = nil
+            guard !group.isCancelled else { return }
+            let msg = RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "\(consumer.displayName) 反向隧道已断开")
+            Task { @MainActor in
+                guard let controller else { return }
+                guard controller.activeGroups[linkId]?.token == group.token else { return }
+                controller.activeGroups.removeValue(forKey: linkId)
+                controller.stoppingGroups[group.token] = group
+                if let idx = controller.links.firstIndex(where: { $0.id == linkId }), controller.links[idx].state.isLive {
+                    controller.links[idx].state = .failed(msg)
+                }
+                controller.syncTimerState()
+                Task.detached(priority: .userInitiated) { [weak controller] in
+                    group.terminateAndWait()
+                    await MainActor.run { [weak controller] in
+                        _ = controller?.stoppingGroups.removeValue(forKey: group.token)
+                    }
+                }
+            }
+        }
+
+        do {
+            let launched = try group.launchAndRegister(leg2)
+            guard launched else { return }
+        } catch {
+            await fail("无法启动到 \(consumer.displayName) 的 SSH：\(error.localizedDescription)")
+            return
+        }
+
+        // Wait up to 12s (monotonic) for OpenSSH to confirm allocated remote port for our exact target
+        let leg2Deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        var allocatedPort: Int?
+        while ContinuousClock.now < leg2Deadline {
+            if group.isCancelled { return }
+            if !leg2.isRunning {
+                try? await Task.sleep(nanoseconds: 40_000_000)
+                await fail(RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "在 \(consumer.displayName) 开启反向端口失败"))
+                return
+            }
+            if let p = RelayErrorClassifier.parseAllocatedRemotePort(from: leg2Collector.snapshot(), expectedTarget: expectedTargetHint) {
+                allocatedPort = p
+                break
+            }
+            try? await Task.sleep(nanoseconds: 90_000_000)
+        }
+
+        guard let remotePort = allocatedPort, leg2.isRunning, !group.isCancelled else {
+            await fail(RelayErrorClassifier.classify(stderr: leg2Collector.snapshot(), fallback: "等待 \(consumer.displayName) 分配反向端口超时"))
+            return
+        }
+
+        await MainActor.run { [weak controller] in
+            guard let controller else { return }
+            guard controller.activeGroups[linkId]?.token == group.token else { return }
+            guard let idx = controller.links.firstIndex(where: { $0.id == linkId }),
+                  case .connecting = controller.links[idx].state,
+                  controller.links[idx].deadline > ContinuousClock.now,
+                  !group.isCancelled,
+                  leg2.isRunning else {
+                return
+            }
+            controller.links[idx].remotePort = remotePort
+            controller.links[idx].state = .active
+            controller.syncTimerState()
+            if let cmd = controller.links[idx].sshCommand {
+                controller.lastNotice = "已连通并复制：\(cmd)"
+            }
+        }
+    }
+}

@@ -1,6 +1,8 @@
 import Foundation
 
 public struct SSHNode: Identifiable, Hashable, Sendable {
+    public static let localNodeID = "__retunnel_local__"
+
     public let id: String
     public let alias: String
     public let displayName: String
@@ -32,8 +34,8 @@ public struct SSHNode: Identifiable, Hashable, Sendable {
 
     public static func local(user: String = NSUserName()) -> SSHNode {
         SSHNode(
-            id: "local",
-            alias: "local",
+            id: localNodeID,
+            alias: localNodeID,
             displayName: "This Mac",
             hostName: "127.0.0.1",
             user: user,
@@ -143,24 +145,28 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
     public let providerName: String
     public let providerUser: String
     public let providerPort: Int
+    public let requestedTTL: RelayTTL
     public var remotePort: Int?
-    public var localBridgePort: Int?
+    public var localBridgeSocket: String?
     public let createdAt: Date
     public var expiresAt: Date
+    public var deadline: ContinuousClock.Instant
     public var state: RelayState
 
     public init(
-        id: String = UUID().uuidString.prefix(8).lowercased(),
+        id: String = UUID().uuidString.lowercased(),
         consumerId: String,
         consumerName: String,
         providerId: String,
         providerName: String,
         providerUser: String,
         providerPort: Int = 22,
+        requestedTTL: RelayTTL = .min30,
         remotePort: Int? = nil,
-        localBridgePort: Int? = nil,
+        localBridgeSocket: String? = nil,
         createdAt: Date = Date(),
         expiresAt: Date,
+        deadline: ContinuousClock.Instant? = nil,
         state: RelayState = .connecting(stage: "正在建立反向隧道…")
     ) {
         self.id = id
@@ -170,28 +176,48 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         self.providerName = providerName
         self.providerUser = providerUser
         self.providerPort = providerPort
+        self.requestedTTL = requestedTTL
         self.remotePort = remotePort
-        self.localBridgePort = localBridgePort
+        self.localBridgeSocket = localBridgeSocket
         self.createdAt = createdAt
         self.expiresAt = expiresAt
+        let dur = max(0, expiresAt.timeIntervalSince(createdAt))
+        self.deadline = deadline ?? ContinuousClock.now.advanced(by: .seconds(dur))
         self.state = state
     }
 
+    private static func isSafeSSHUser(_ u: String) -> Bool {
+        !u.isEmpty && u.range(of: #"^[A-Za-z0-9._-]+$"#, options: .regularExpression) != nil
+    }
+
+    private static func shellQuote(_ s: String) -> String {
+        "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    /// Only expose copyable commands while the relay is actively up.
     public var sshCommand: String? {
-        guard let port = remotePort, port > 0 else { return nil }
-        return "ssh -p \(port) \(providerUser)@127.0.0.1"
+        guard state == .active, let port = remotePort, port > 0 else { return nil }
+        if Self.isSafeSSHUser(providerUser) {
+            return "ssh -p \(port) \(providerUser)@127.0.0.1"
+        }
+        return "ssh -p \(port) -l \(Self.shellQuote(providerUser)) 127.0.0.1"
     }
 
     public var scpCommand: String? {
-        guard let port = remotePort, port > 0 else { return nil }
-        return "scp -P \(port) \(providerUser)@127.0.0.1:/path/to/file ."
+        guard state == .active, let port = remotePort, port > 0 else { return nil }
+        if Self.isSafeSSHUser(providerUser) {
+            return "scp -P \(port) \(providerUser)@127.0.0.1:/path/to/file ."
+        }
+        return "scp -P \(port) -o User=\(Self.shellQuote(providerUser)) 127.0.0.1:/path/to/file ."
     }
 
-    public func remainingSeconds(at now: Date = Date()) -> Int {
-        max(0, Int(expiresAt.timeIntervalSince(now).rounded(.down)))
+    public func remainingSeconds(at now: ContinuousClock.Instant = .now) -> Int {
+        let diff = now.duration(to: deadline)
+        let sec = Double(diff.components.seconds) + Double(diff.components.attoseconds) / 1e18
+        return max(0, Int(sec.rounded(.down)))
     }
 
-    public func formattedRemaining(at now: Date = Date()) -> String {
+    public func formattedRemaining(at now: ContinuousClock.Instant = .now) -> String {
         let sec = remainingSeconds(at: now)
         if sec <= 0 { return "0s" }
         let mins = sec / 60
@@ -207,7 +233,7 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         return String(format: "%d:%02d", mins, remSec)
     }
 
-    public func isLowTTL(at now: Date = Date()) -> Bool {
+    public func isLowTTL(at now: ContinuousClock.Instant = .now) -> Bool {
         remainingSeconds(at: now) <= 120
     }
 }

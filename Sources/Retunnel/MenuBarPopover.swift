@@ -1,21 +1,28 @@
 import AppKit
 import SwiftUI
-import BackhopCore
+import RetunnelCore
 
 struct MenuBarPopoverView: View {
-    @ObservedObject var controller: BackhopController
+    @ObservedObject var controller: RetunnelController
+    @ObservedObject var updater: UpdateManager
     let onOpenTopology: () -> Void
     @State private var copiedLinkId: String?
 
     var body: some View {
+        let _ = controller.displayTick
+        let nowMono = ContinuousClock.now
+
         VStack(alignment: .leading, spacing: 0) {
             // Header
             HStack(spacing: 8) {
                 Image(systemName: "point.3.connected.trianglepath.dotted")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.tint)
-                Text("Backhop")
+                Text("Retunnel")
                     .font(.system(size: 13.5, weight: .semibold))
+                Text("v\(updater.currentVersionString)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
                 if !controller.activeLinks.isEmpty {
                     Text("\(controller.activeLinks.count)")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
@@ -36,6 +43,9 @@ struct MenuBarPopoverView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 11)
+
+            // Update banner (only shown when a newer GitHub Release exists or update is in progress)
+            updateBanner
 
             Divider()
 
@@ -58,9 +68,9 @@ struct MenuBarPopoverView: View {
                 .padding(.horizontal, 16)
             } else {
                 ScrollView {
-                    VStack(spacing: 8) {
+                    LazyVStack(spacing: 8) {
                         ForEach(controller.links) { link in
-                            linkRow(link)
+                            linkRow(link, nowMono: nowMono)
                         }
                     }
                     .padding(12)
@@ -109,10 +119,18 @@ struct MenuBarPopoverView: View {
                 .buttonStyle(.borderless)
                 .help("重新读取 ~/.ssh/config")
 
+                Button {
+                    Task { await updater.checkForUpdates(userInitiated: true) }
+                } label: {
+                    Image(systemName: "arrow.down.circle")
+                        .font(.system(size: 11.5))
+                }
+                .buttonStyle(.borderless)
+                .help("检查 GitHub 新版本")
+
                 Spacer()
 
                 Button("退出") {
-                    controller.killAll()
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderless)
@@ -122,12 +140,107 @@ struct MenuBarPopoverView: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 9)
         }
-        .frame(width: 344)
+        .frame(width: 356)
     }
 
     @ViewBuilder
-    private func linkRow(_ link: RelayLink) -> some View {
-        let low = link.isLowTTL(at: controller.now)
+    private var updateBanner: some View {
+        switch updater.state {
+        case .available(let rel):
+            Divider()
+            HStack(spacing: 8) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.blue)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("发现新版本 v\(rel.version)")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text("GitHub Releases 自动校检升级")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("更新并重启") {
+                    Task {
+                        await updater.downloadAndInstall(release: rel) {
+                            await controller.shutdownAllForQuit()
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.mini)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color.accentColor.opacity(0.08))
+        case .checking:
+            Divider()
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在检查 GitHub 更新…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        case .downloading(let v):
+            Divider()
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在下载 v\(v) 并校验 SHA-256…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        case .installing(let v):
+            Divider()
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在安装 v\(v) 并重启…")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        case .upToDate(let v):
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.green)
+                Text("已是最新版本 v\(v)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        case .error(let msg):
+            Divider()
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.orange)
+                Text(msg)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+        case .idle:
+            EmptyView()
+        }
+    }
+
+    @ViewBuilder
+    private func linkRow(_ link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
+        let low = link.isLowTTL(at: nowMono)
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle()
@@ -139,7 +252,7 @@ struct MenuBarPopoverView: View {
                 Spacer()
                 switch link.state {
                 case .active:
-                    Text(link.formattedRemaining(at: controller.now))
+                    Text(link.formattedRemaining(at: nowMono))
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                         .foregroundStyle(low ? Color.orange : Color.secondary)
                 case .connecting(let stage):
@@ -168,6 +281,11 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.red.opacity(0.9))
                         .lineLimit(2)
                     Spacer()
+                    Button("重试") {
+                        controller.createRelay(consumerId: link.consumerId, providerId: link.providerId, ttl: link.requestedTTL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
                     Button("清除") {
                         controller.dismissFailed(linkId: link.id)
                     }
@@ -238,7 +356,8 @@ struct MenuBarPopoverView: View {
 
     private func copyText(_ value: String, id: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        let ok = NSPasteboard.general.setString(value, forType: .string)
+        guard ok else { return }
         copiedLinkId = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
             if copiedLinkId == id { copiedLinkId = nil }

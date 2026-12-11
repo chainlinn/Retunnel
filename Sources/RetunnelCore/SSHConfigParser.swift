@@ -1,13 +1,17 @@
 import Foundation
 
 public enum SSHConfigParser {
+    private enum ProxyDirective: Sendable {
+        case jump(String)
+        case command(String)
+    }
+
     private struct HostBlock {
         let patterns: [String]
         var hostName: String?
         var user: String?
         var port: Int?
-        var proxyJump: String?
-        var proxyCommand: String?
+        var firstProxy: ProxyDirective?
     }
 
     public static var defaultConfigURL: URL {
@@ -17,49 +21,56 @@ public enum SSHConfigParser {
     }
 
     public static func loadTopology(from url: URL = defaultConfigURL) -> SSHTopology {
-        var visited = Set<String>()
+        var stack: [String] = []
         var blocks: [HostBlock] = []
-        parseFile(url: url, baseDir: url.deletingLastPathComponent(), depth: 0, visited: &visited, into: &blocks)
+        let sshRoot = url.deletingLastPathComponent()
+        parseFile(url: url, sshRoot: sshRoot, depth: 0, stack: &stack, into: &blocks)
         return buildTopology(from: blocks)
     }
 
     public static func parse(configText: String) -> SSHTopology {
         var blocks: [HostBlock] = []
-        parseText(configText, baseDir: nil, depth: 0, visited: nil, into: &blocks)
+        parseText(configText, sshRoot: nil, depth: 0, stack: nil, into: &blocks)
         return buildTopology(from: blocks)
     }
 
     private static func parseFile(
         url: URL,
-        baseDir: URL,
+        sshRoot: URL,
         depth: Int,
-        visited: inout Set<String>,
+        stack: inout [String],
         into blocks: inout [HostBlock]
     ) {
         guard depth <= 5 else { return }
         let standardized = url.standardizedFileURL.path
-        guard !visited.contains(standardized) else { return }
-        visited.insert(standardized)
+        guard !stack.contains(standardized) else { return }
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
 
-        var localVisited = visited
-        parseText(text, baseDir: baseDir, depth: depth, visited: &localVisited, into: &blocks)
-        visited = localVisited
+        stack.append(standardized)
+        var localStack = stack
+        parseText(text, sshRoot: sshRoot, depth: depth, stack: &localStack, into: &blocks)
+        stack.removeLast()
     }
 
     private static func parseText(
         _ text: String,
-        baseDir: URL?,
+        sshRoot: URL?,
         depth: Int,
-        visited: UnsafeMutablePointer<Set<String>>?,
+        stack: UnsafeMutablePointer<[String]>?,
         into blocks: inout [HostBlock]
     ) {
-        var current: HostBlock?
+        // OpenSSH treats options before any `Host`/`Match` as unconditional global defaults (`Host *`).
+        var current: HostBlock? = HostBlock(patterns: ["*"])
         var inMatchBlock = false
 
         func flush() {
             if let b = current {
-                blocks.append(b)
+                // Only keep implicit leading block if it actually carried options
+                let isEmptyImplicit = b.patterns == ["*"]
+                    && b.hostName == nil && b.user == nil && b.port == nil && b.firstProxy == nil
+                if !isEmptyImplicit {
+                    blocks.append(b)
+                }
                 current = nil
             }
         }
@@ -74,16 +85,22 @@ public enum SSHConfigParser {
             guard !key.isEmpty, !val.isEmpty else { continue }
 
             if key == "include" {
+                // Keep lexical context for subsequent lines in the same Host block if inside one
+                let savedPatterns = current?.patterns
+                let savedMatch = inMatchBlock
                 flush()
-                inMatchBlock = false
-                if let baseDir, let visitedPtr = visited {
+                if !savedMatch, let sshRoot, let stackPtr = stack {
                     for pattern in splitTokens(val) {
-                        for fileURL in expandIncludePattern(pattern, baseDir: baseDir) {
-                            var v = visitedPtr.pointee
-                            parseFile(url: fileURL, baseDir: fileURL.deletingLastPathComponent(), depth: depth + 1, visited: &v, into: &blocks)
-                            visitedPtr.pointee = v
+                        for fileURL in expandIncludePattern(pattern, sshRoot: sshRoot) {
+                            var s = stackPtr.pointee
+                            parseFile(url: fileURL, sshRoot: sshRoot, depth: depth + 1, stack: &s, into: &blocks)
+                            stackPtr.pointee = s
                         }
                     }
+                }
+                inMatchBlock = savedMatch
+                if !savedMatch, let pats = savedPatterns {
+                    current = HostBlock(patterns: pats)
                 }
                 continue
             }
@@ -116,9 +133,9 @@ public enum SSHConfigParser {
                     b.port = p
                 }
             case "proxyjump":
-                if b.proxyJump == nil { b.proxyJump = unquote(val) }
+                if b.firstProxy == nil { b.firstProxy = .jump(unquote(val)) }
             case "proxycommand":
-                if b.proxyCommand == nil { b.proxyCommand = unquote(val) }
+                if b.firstProxy == nil { b.firstProxy = .command(unquote(val)) }
             default:
                 break
             }
@@ -128,38 +145,36 @@ public enum SSHConfigParser {
     }
 
     private static func buildTopology(from blocks: [HostBlock]) -> SSHTopology {
-        // Collect unique concrete host aliases in declaration order (ignoring wildcard patterns)
         var concreteOrder: [String] = []
         var seenConcrete = Set<String>()
         for b in blocks {
             for pat in b.patterns {
-                guard !pat.hasPrefix("!"), !containsWildcard(pat) else { continue }
+                // Reject wildcards, negations, and option-shaped aliases (`-foo`)
+                guard !pat.hasPrefix("!"), !pat.hasPrefix("-"), !containsWildcard(pat) else { continue }
                 if seenConcrete.insert(pat).inserted {
                     concreteOrder.append(pat)
                 }
             }
         }
 
-        // Resolve OpenSSH first-match-wins options for each concrete host
+        let localID = SSHNode.localNodeID
         var nodes: [SSHNode] = [SSHNode.local()]
-        var nodeIds = Set<String>(["local"])
+        var nodeIds = Set<String>([localID])
 
         for alias in concreteOrder {
             var hostName: String?
             var user: String?
             var port: Int?
-            var proxyJump: String?
-            var proxyCommand: String?
+            var firstProxy: ProxyDirective?
 
             for b in blocks where hostMatches(alias: alias, patterns: b.patterns) {
                 if hostName == nil, let v = b.hostName { hostName = v }
                 if user == nil, let v = b.user { user = v }
                 if port == nil, let v = b.port { port = v }
-                if proxyJump == nil, let v = b.proxyJump { proxyJump = v }
-                if proxyCommand == nil, let v = b.proxyCommand { proxyCommand = v }
+                if firstProxy == nil, let v = b.firstProxy { firstProxy = v }
             }
 
-            let jumpChain = parseJumpChain(proxyJump: proxyJump, proxyCommand: proxyCommand)
+            let jumpChain = parseJumpChain(proxy: firstProxy)
             let node = SSHNode(
                 id: alias,
                 alias: alias,
@@ -174,12 +189,12 @@ public enum SSHConfigParser {
             nodeIds.insert(alias)
         }
 
-        // Also synthesize implicit jump nodes referenced by ProxyJump if not explicitly declared
+        // Synthesize implicit jump nodes referenced by ProxyJump if not explicitly declared
         var extraNodes: [SSHNode] = []
         for n in nodes where !n.isLocal {
-            for hop in n.proxyJumpChain where !hop.isEmpty && !nodeIds.contains(hop) {
+            for hop in n.proxyJumpChain {
                 let hopAlias = stripUserAndPort(hop)
-                if !hopAlias.isEmpty && !nodeIds.contains(hopAlias) {
+                if !hopAlias.isEmpty && !hopAlias.hasPrefix("-") && !nodeIds.contains(hopAlias) {
                     nodeIds.insert(hopAlias)
                     extraNodes.append(SSHNode(id: hopAlias, alias: hopAlias, displayName: hopAlias))
                 }
@@ -187,7 +202,6 @@ public enum SSHConfigParser {
         }
         nodes.append(contentsOf: extraNodes)
 
-        // Build directed static reachability edges
         var edges: [SSHStaticEdge] = []
         var seenEdges = Set<String>()
         func addEdge(from: String, to: String) {
@@ -198,13 +212,20 @@ public enum SSHConfigParser {
             }
         }
 
+        // Index declared chains so a jump host that itself has a ProxyJump does not gain a fake shortcut from local
+        let hasOwnJump = Set(nodes.filter { !$0.proxyJumpChain.isEmpty }.map(\.id))
+
         for n in nodes where !n.isLocal {
             let hops = n.proxyJumpChain.map(stripUserAndPort).filter { !$0.isEmpty && $0 != n.id }
             if hops.isEmpty {
-                addEdge(from: "local", to: n.id)
+                addEdge(from: localID, to: n.id)
             } else {
-                var prev = "local"
-                for hop in hops {
+                var prev = localID
+                for (i, hop) in hops.enumerated() {
+                    if i == 0 && hasOwnJump.contains(hop) {
+                        prev = hop
+                        continue
+                    }
                     addEdge(from: prev, to: hop)
                     prev = hop
                 }
@@ -215,35 +236,45 @@ public enum SSHConfigParser {
         return SSHTopology(nodes: nodes, staticEdges: edges)
     }
 
-    private static func parseJumpChain(proxyJump: String?, proxyCommand: String?) -> [String] {
-        if let pj = proxyJump?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !pj.isEmpty,
-           pj.lowercased() != "none" {
+    private static func parseJumpChain(proxy: ProxyDirective?) -> [String] {
+        guard let proxy else { return [] }
+        switch proxy {
+        case .jump(let raw):
+            let pj = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if pj.isEmpty || pj.lowercased() == "none" { return [] }
             return pj.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        }
-        // Detect classic `ProxyCommand ssh ... -W %h:%p <jumpHost>`
-        if let pc = proxyCommand, pc.lowercased().contains("ssh") {
-            let toks = splitTokens(pc)
-            if let wIdx = toks.firstIndex(of: "-W"), wIdx + 2 < toks.count {
-                let candidate = toks.last ?? ""
-                if !candidate.isEmpty && !candidate.hasPrefix("-") && !candidate.contains("%") {
-                    return [candidate]
+        case .command(let pc):
+            let trimmed = pc.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || trimmed.lowercased() == "none" { return [] }
+            if trimmed.lowercased().contains("ssh") {
+                let toks = splitTokens(trimmed)
+                if let wIdx = toks.firstIndex(of: "-W"), wIdx + 2 < toks.count {
+                    let candidate = toks.last ?? ""
+                    if !candidate.isEmpty && !candidate.hasPrefix("-") && !candidate.contains("%") {
+                        return [candidate]
+                    }
                 }
             }
+            return []
         }
-        return []
     }
 
     private static func stripUserAndPort(_ hop: String) -> String {
         var s = hop.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.lowercased().hasPrefix("ssh://") {
+            s = String(s.dropFirst(6))
+        }
         if let at = s.lastIndex(of: "@") {
             s = String(s[s.index(after: at)...])
         }
         if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
             return String(s[s.index(after: s.startIndex)..<close])
         }
-        if let colon = s.lastIndex(of: ":"), Int(s[s.index(after: colon)...]) != nil {
-            s = String(s[..<colon])
+        // Only strip `:port` when there is a single colon (don't corrupt bare IPv6 literals)
+        if s.filter({ $0 == ":" }).count == 1,
+           let colon = s.lastIndex(of: ":"),
+           Int(s[s.index(after: colon)...]) != nil {
+            return String(s[..<colon])
         }
         return s
     }
@@ -332,14 +363,15 @@ public enum SSHConfigParser {
         return s
     }
 
-    private static func expandIncludePattern(_ pattern: String, baseDir: URL) -> [URL] {
+    private static func expandIncludePattern(_ pattern: String, sshRoot: URL) -> [URL] {
         let expanded: String
         if pattern.hasPrefix("~/") {
             expanded = FileManager.default.homeDirectoryForCurrentUser.path + String(pattern.dropFirst())
         } else if pattern.hasPrefix("/") {
             expanded = pattern
         } else {
-            expanded = baseDir.appendingPathComponent(pattern).path
+            // OpenSSH resolves relative user Include patterns against ~/.ssh
+            expanded = sshRoot.appendingPathComponent(pattern).path
         }
 
         var gt = glob_t()

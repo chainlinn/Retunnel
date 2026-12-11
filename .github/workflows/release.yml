@@ -1,0 +1,54 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Run RetunnelCore tests
+        run: ./scripts/test-core.sh
+
+      - name: Build & package Retunnel.app
+        env:
+          RETUNNEL_VERSION: ${{ steps.ver.outputs.version }}
+          RETUNNEL_GITHUB_REPO: ${{ github.repository }}
+        run: ./scripts/build-app.sh --zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          ZIP_FILE="dist/Retunnel-macos-arm64.zip"
+          SUM_FILE="dist/SHA256SUMS.txt"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ZIP_FILE" "$SUM_FILE" --clobber
+          else
+            gh release create "$TAG" "$ZIP_FILE" "$SUM_FILE" \
+              --title "Retunnel $TAG" \
+              --generate-notes
+          fi

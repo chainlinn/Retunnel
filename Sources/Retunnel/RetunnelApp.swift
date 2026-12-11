@@ -1,14 +1,24 @@
 import AppKit
 import Combine
 import SwiftUI
-import BackhopCore
+import RetunnelCore
 
 @MainActor
 final class AppLifecycleDelegate: NSObject, NSApplicationDelegate {
-    weak var controller: BackhopController?
+    weak var controller: RetunnelController?
+    private var isShuttingDown = false
 
-    func applicationWillTerminate(_ notification: Notification) {
-        controller?.killAll()
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller, !isShuttingDown else { return .terminateNow }
+        if controller.activeLinks.isEmpty && !controller.isProbing {
+            return .terminateNow
+        }
+        isShuttingDown = true
+        Task { @MainActor in
+            await controller.shutdownAllForQuit()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }
 
@@ -17,7 +27,7 @@ final class ClipboardWatcher: ObservableObject {
     private var cancellable: AnyCancellable?
     private var copiedActiveIds = Set<String>()
 
-    func attach(to controller: BackhopController) {
+    func attach(to controller: RetunnelController) {
         cancellable = controller.$links.sink { [weak self] links in
             guard let self else { return }
             let liveIds = Set(links.map(\.id))
@@ -33,15 +43,16 @@ final class ClipboardWatcher: ObservableObject {
 }
 
 @main
-struct BackhopApp: App {
+struct RetunnelApp: App {
     @NSApplicationDelegateAdaptor(AppLifecycleDelegate.self) private var appDelegate
-    @StateObject private var controller = BackhopController()
+    @StateObject private var controller = RetunnelController()
+    @StateObject private var updater = UpdateManager()
     @StateObject private var clipboardWatcher = ClipboardWatcher()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         MenuBarExtra {
-            MenuBarPopoverView(controller: controller) {
+            MenuBarPopoverView(controller: controller, updater: updater) {
                 openTopologyWindow()
             }
             .onAppear {
@@ -55,8 +66,8 @@ struct BackhopApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("Backhop · SSH 反向借道拓扑", id: "topology") {
-            TopologyCanvasView(controller: controller)
+        Window("Retunnel · SSH 反向借道拓扑", id: "topology") {
+            TopologyCanvasView(controller: controller, updater: updater)
                 .frame(minWidth: 780, minHeight: 520)
                 .onAppear {
                     bindLifecycleIfNeeded()
@@ -70,10 +81,10 @@ struct BackhopApp: App {
     private var menuBarLabel: some View {
         HStack(spacing: 4) {
             Image(systemName: "point.3.connected.trianglepath.dotted")
-            if let summary = controller.shortestRemaining {
-                Text("\(summary.count) · \(summary.text)")
+            if let summary = controller.menuBarSummary {
+                Text("\(summary.count) · \(summary.shortestText)")
                     .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(summary.low ? Color.orange : Color.primary)
+                    .foregroundStyle(summary.isLow ? Color.orange : Color.primary)
             }
         }
     }
@@ -82,6 +93,7 @@ struct BackhopApp: App {
         if appDelegate.controller == nil {
             appDelegate.controller = controller
             clipboardWatcher.attach(to: controller)
+            updater.startAutoChecks()
         }
     }
 
