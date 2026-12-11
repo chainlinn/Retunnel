@@ -279,7 +279,56 @@ expect(sendAgentFrame(makeSignReq(blob: k2))?.first == 5, "disallowed key sign r
 expect(sendAgentFrame(Data([17, 0, 0, 0, 0]))?.first == 5, "mutating opcode strictly rejected")
 proxy.stop()
 
-print("ALL 7 RETUNNEL CORE TESTS PASSED!")
+// 8. Outer Ghost Host Discovery & Reversible retunnel.conf Sync
+let remoteCfg = """
+Host gpu-inner
+    HostName 10.0.8.9
+    User ai
+    Port 2222
+
+Host company
+    HostName 100.124.65.70
+
+Host local-loop
+    HostName 127.0.0.1
+
+Host *
+    ServerAliveInterval 30
+"""
+let viaCompany = topo.node(id: "company")!
+let ghosts = RemoteHostDiscovery.parseDiscoveredHosts(
+    configText: remoteCfg,
+    viaNode: viaCompany,
+    existingNodes: [SSHNode.local(), viaCompany]
+)
+expect(ghosts.count == 1 && ghosts[0].alias == "gpu-inner" && ghosts[0].port == 2222 && ghosts[0].user == "ai", "ghost discovery filtering: \(ghosts)")
+
+let syncDir = URL(fileURLWithPath: "/tmp/rt-sync-test-\(getpid())", isDirectory: true)
+try FileManager.default.createDirectory(at: syncDir, withIntermediateDirectories: true)
+defer { try? FileManager.default.removeItem(at: syncDir) }
+let mainCfgURL = syncDir.appendingPathComponent("config")
+let managedCfgURL = syncDir.appendingPathComponent("retunnel.conf")
+try "Host existing\n    HostName 1.2.3.4\n".write(to: mainCfgURL, atomically: true, encoding: .utf8)
+
+try RetunnelSSHConfigSync.upsertManagedHost(
+    alias: "gpu-inner",
+    hostName: "10.0.8.9",
+    user: "ai",
+    port: 2222,
+    proxyJump: "company",
+    mainConfigURL: mainCfgURL,
+    managedURL: managedCfgURL
+)
+let mainAfter = try String(contentsOf: mainCfgURL, encoding: .utf8)
+let managedAfter = try String(contentsOf: managedCfgURL, encoding: .utf8)
+expect(mainAfter.contains("Include ~/.ssh/retunnel.conf") && mainAfter.contains("Host existing"), "main config preserves user entries and adds Include")
+expect(managedAfter.contains("Host gpu-inner") && managedAfter.contains("ProxyJump company"), "managed retunnel.conf contains host")
+
+try RetunnelSSHConfigSync.removeManagedHost(alias: "gpu-inner", managedURL: managedCfgURL)
+let managedRemoved = try String(contentsOf: managedCfgURL, encoding: .utf8)
+expect(!managedRemoved.contains("Host gpu-inner"), "managed host cleanly removed on deactivate")
+
+print("ALL 8 RETUNNEL CORE TESTS PASSED!")
 SWIFT
 
 "$TEST_BIN"

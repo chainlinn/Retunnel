@@ -334,6 +334,9 @@ public struct MenuBarSummary: Equatable, Sendable {
 @MainActor
 public final class RetunnelController: ObservableObject {
     @Published public private(set) var topology: SSHTopology
+    @Published public private(set) var ghostHosts: [DiscoveredGhostHost] = []
+    @Published public private(set) var ghostStates: [String: GhostActivationState] = [:]
+    @Published public private(set) var isDiscovering: Bool = false
     @Published public private(set) var links: [RelayLink] = []
     @Published public private(set) var probeStates: [String: NodeProbeState] = [:]
     @Published public private(set) var menuBarSummary: MenuBarSummary?
@@ -341,10 +344,15 @@ public final class RetunnelController: ObservableObject {
     @Published public private(set) var isProbing: Bool = false
     @Published public var lastNotice: String?
 
+    private var baseTopology: SSHTopology
+    private var activatedRecords: [String: (node: SSHNode, ghost: DiscoveredGhostHost)] = [:]
+    private var dismissedGhostIds = Set<String>()
     private var activeGroups: [String: ActiveProcessGroup] = [:]
     private var stoppingGroups: [UUID: ActiveProcessGroup] = [:]
     private var activeProbeGroup: ActiveProcessGroup?
+    private var activeDiscoveryGroup: ActiveProcessGroup?
     private var probeGeneration: Int = 0
+    private var discoveryGeneration: Int = 0
     private var noticeGeneration: Int = 0
     private var ticker: Timer?
     private var wakeObserver: NSObjectProtocol?
@@ -352,7 +360,9 @@ public final class RetunnelController: ObservableObject {
 
     public init(configURL: URL = SSHConfigParser.defaultConfigURL) {
         self.configURL = configURL
-        self.topology = SSHConfigParser.loadTopology(from: configURL)
+        let initial = SSHConfigParser.loadTopology(from: configURL)
+        self.baseTopology = initial
+        self.topology = initial
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -411,6 +421,7 @@ public final class RetunnelController: ObservableObject {
             let dir = try LocalSocketHelper.bridgeSocketDirectory()
             let short = String(UUID().uuidString.prefix(8)).lowercased()
             let scriptURL = dir.appendingPathComponent("open-\(short).command")
+            let execLine = Self.shellSSHCommand(for: consumer)
             let script = """
             #!/usr/bin/env bash
             rm -f "$0"
@@ -418,7 +429,7 @@ public final class RetunnelController: ObservableObject {
             printf '\\033[1;32m✓ Retunnel 已连通\\033[0m  %s → %s\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
             printf '命令已复制到剪贴板，登录 %s 后直接 \\033[1m⌘V 粘贴回车\\033[0m 即可连入 %s：\\n\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
             printf '  \\033[1;36m%s\\033[0m\\n\\n' \(shQuote(cmd))
-            exec /usr/bin/ssh -- \(shQuote(consumer.alias))
+            exec \(execLine)
             """
             try script.write(to: scriptURL, atomically: true, encoding: .utf8)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
@@ -436,14 +447,70 @@ public final class RetunnelController: ObservableObject {
         }
     }
 
+    /// Opens macOS Terminal directly into any remote node (supports native config, memory ProxyJump, and jump-credential mode).
+    public func openNodeTerminal(node: SSHNode) {
+        guard !node.isLocal else { return }
+        do {
+            let dir = try LocalSocketHelper.bridgeSocketDirectory()
+            let short = String(UUID().uuidString.prefix(8)).lowercased()
+            let scriptURL = dir.appendingPathComponent("node-\(short).command")
+            let execLine = Self.shellSSHCommand(for: node)
+            let script = """
+            #!/usr/bin/env bash
+            rm -f "$0"
+            clear
+            exec \(execLine)
+            """
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+            if let termURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.open([scriptURL], withApplicationAt: termURL, configuration: cfg)
+            } else {
+                NSWorkspace.shared.open(scriptURL)
+            }
+        } catch {
+            showNotice("无法打开终端：\(error.localizedDescription)", autoDismissAfter: 4.0)
+        }
+    }
+
+    private func rebuildEffectiveTopology() {
+        var nodes = baseTopology.nodes
+        var edges = baseTopology.staticEdges
+        var existingIds = Set(nodes.map(\.id))
+        var existingEdges = Set(edges.map(\.id))
+
+        for (_, rec) in activatedRecords.sorted(by: { $0.key < $1.key }) {
+            let n = rec.node
+            if existingIds.insert(n.id).inserted {
+                nodes.append(n)
+            }
+            let edge = SSHStaticEdge(from: rec.ghost.viaNodeId, to: n.id)
+            if existingEdges.insert(edge.id).inserted {
+                edges.append(edge)
+            }
+        }
+        topology = SSHTopology(nodes: nodes, staticEdges: edges)
+    }
+
     public func reloadConfig() {
         cancelProbes()
+        cancelDiscovery()
         probeStates.removeAll()
         let url = configURL
         Task.detached(priority: .userInitiated) { [weak self] in
             let loaded = SSHConfigParser.loadTopology(from: url)
             await MainActor.run { [weak self] in
-                self?.topology = loaded
+                guard let self else { return }
+                self.baseTopology = loaded
+                // Drop any activated records that are now natively present in ~/.ssh/config
+                let nativeAliases = Set(loaded.nodes.map { $0.alias.lowercased() })
+                self.activatedRecords = self.activatedRecords.filter { !nativeAliases.contains($0.value.node.alias.lowercased()) }
+                self.rebuildEffectiveTopology()
+                // Filter ghosts against the refreshed topology
+                let existing = Set(self.topology.nodes.map { $0.alias.lowercased() })
+                self.ghostHosts.removeAll { existing.contains($0.alias.lowercased()) }
             }
         }
     }
@@ -517,6 +584,10 @@ public final class RetunnelController: ObservableObject {
         }
         guard !consumer.isLocal else {
             showNotice("本机已可直接正向 ssh \(provider.alias)，无需反向借道")
+            return nil
+        }
+        if case .activatedJumpCredential(let viaAlias) = consumer.accessMode {
+            showNotice("\(consumer.displayName) 当前使用 \(viaAlias) 跳板凭证，支持作为被连目标或直接打开终端", autoDismissAfter: 5.0)
             return nil
         }
         guard !consumer.alias.hasPrefix("-"), (provider.isLocal || !provider.alias.hasPrefix("-")) else {
@@ -629,6 +700,7 @@ public final class RetunnelController: ObservableObject {
         ticker?.invalidate()
         ticker = nil
         cancelProbes()
+        cancelDiscovery()
         let all = Array(activeGroups.values) + Array(stoppingGroups.values)
         activeGroups.removeAll()
         links.removeAll()
@@ -684,7 +756,7 @@ public final class RetunnelController: ObservableObject {
                     let node = targets[nextIdx]
                     nextIdx += 1
                     tg.addTask {
-                        let res = await Self.probeSingleNode(alias: node.alias, group: probeGroup)
+                        let res = await Self.probeSingleNode(node: node, group: probeGroup)
                         return (node.id, res)
                     }
                 }
@@ -697,7 +769,7 @@ public final class RetunnelController: ObservableObject {
                         let node = targets[nextIdx]
                         nextIdx += 1
                         tg.addTask {
-                            let res = await Self.probeSingleNode(alias: node.alias, group: probeGroup)
+                            let res = await Self.probeSingleNode(node: node, group: probeGroup)
                             return (node.id, res)
                         }
                     }
@@ -709,11 +781,282 @@ public final class RetunnelController: ObservableObject {
                 if self.activeProbeGroup?.token == probeGroup.token {
                     self.activeProbeGroup = nil
                 }
+                // Automatically follow up with quiet outer-host discovery on reachable hosts
+                if !self.isDiscovering {
+                    self.discoverOuterHosts(silentIfEmpty: true)
+                }
             }
         }
     }
 
+    // MARK: - Outer Relay Host Discovery & Activation
+
+    public func cancelDiscovery() {
+        discoveryGeneration &+= 1
+        if let g = activeDiscoveryGroup {
+            activeDiscoveryGroup = nil
+            stoppingGroups[g.token] = g
+            Task.detached(priority: .utility) { [weak self] in
+                g.terminateAndWait(graceSeconds: 0.25, cleanupRemoteSocket: false)
+                await MainActor.run { [weak self] in
+                    _ = self?.stoppingGroups.removeValue(forKey: g.token)
+                }
+            }
+        }
+        isDiscovering = false
+    }
+
+    public func discoverOuterHosts(silentIfEmpty: Bool = false) {
+        guard !isDiscovering else { return }
+        let candidates = topology.nodes.filter { node in
+            guard !node.isLocal, !node.alias.hasPrefix("-") else { return false }
+            if case .activatedJumpCredential = node.accessMode { return false }
+            if case .unreachable = probeStates[node.id] { return false }
+            return true
+        }
+        guard !candidates.isEmpty else {
+            if !silentIfEmpty { showNotice("暂无可扫描的在线主机", autoDismissAfter: 3.0) }
+            return
+        }
+
+        discoveryGeneration &+= 1
+        let gen = discoveryGeneration
+        isDiscovering = true
+        let existingSnapshot = topology.nodes
+        let dismissedSnapshot = dismissedGhostIds
+        let discGroup = ActiveProcessGroup()
+        activeDiscoveryGroup = discGroup
+
+        Task.detached(priority: .utility) { [weak self] in
+            let maxConcurrent = 3
+            var nextIdx = 0
+            var collected: [DiscoveredGhostHost] = []
+
+            await withTaskGroup(of: [DiscoveredGhostHost].self) { tg in
+                while nextIdx < min(maxConcurrent, candidates.count) {
+                    let node = candidates[nextIdx]
+                    nextIdx += 1
+                    tg.addTask {
+                        await Self.fetchOuterHosts(from: node, existingNodes: existingSnapshot, group: discGroup)
+                    }
+                }
+                for await batch in tg {
+                    collected.append(contentsOf: batch)
+                    if !discGroup.isCancelled && nextIdx < candidates.count {
+                        let node = candidates[nextIdx]
+                        nextIdx += 1
+                        tg.addTask {
+                            await Self.fetchOuterHosts(from: node, existingNodes: existingSnapshot, group: discGroup)
+                        }
+                    }
+                }
+            }
+
+            // Deduplicate globally by alias (preferring direct Ring-1 parents) and exclude dismissed hosts
+            var seenAliases = Set<String>()
+            let finalGhosts = collected.filter { ghost in
+                guard !dismissedSnapshot.contains(ghost.id) else { return false }
+                return seenAliases.insert(ghost.alias.lowercased()).inserted
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.discoveryGeneration == gen else { return }
+                self.isDiscovering = false
+                if self.activeDiscoveryGroup?.token == discGroup.token {
+                    self.activeDiscoveryGroup = nil
+                }
+                let liveExisting = Set(self.topology.nodes.map { $0.alias.lowercased() })
+                self.ghostHosts = finalGhosts.filter { !liveExisting.contains($0.alias.lowercased()) }
+                if !self.ghostHosts.isEmpty {
+                    self.showNotice("外围雷达发现 \(self.ghostHosts.count) 台可激活借道机（虚线卡片点击即可激活）", autoDismissAfter: 4.5)
+                } else if !silentIfEmpty {
+                    self.showNotice("未在外围主机 ~/.ssh/config 中发现新的下游主机", autoDismissAfter: 3.5)
+                }
+            }
+        }
+    }
+
+    public func dismissGhostHost(id: String) {
+        dismissedGhostIds.insert(id)
+        ghostHosts.removeAll { $0.id == id }
+        ghostStates.removeValue(forKey: id)
+    }
+
+    public func activateGhostHost(_ ghost: DiscoveredGhostHost, persistToConfig: Bool = false) {
+        if case .activating = ghostStates[ghost.id] { return }
+        ghostStates[ghost.id] = .activating
+
+        let probeGroup = ActiveProcessGroup()
+        stoppingGroups[probeGroup.token] = probeGroup
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            // 1. Try native OpenSSH ProxyJump (-J viaAlias) using Mac's own SSH keys
+            let candidateProxyNode = SSHNode(
+                id: ghost.alias,
+                alias: ghost.alias,
+                displayName: ghost.alias,
+                hostName: ghost.hostName,
+                user: ghost.user,
+                port: ghost.port,
+                proxyJumpChain: [ghost.viaAlias],
+                isLocal: false,
+                accessMode: .activatedProxyJump(viaAlias: ghost.viaAlias, persisted: false)
+            )
+            let directRes = await Self.probeSingleNode(node: candidateProxyNode, group: probeGroup)
+
+            enum ActivationOutcome {
+                case proxyJump(rttMs: Int)
+                case jumpCredential(rttMs: Int)
+                case failed(String)
+            }
+
+            let outcome: ActivationOutcome
+            switch directRes {
+            case .reachable(let rtt):
+                outcome = .proxyJump(rttMs: rtt)
+            case .unreachable(let reason):
+                // 2. Fallback: check whether `viaAlias` itself holds the key to reach `ghost.alias`
+                let hopRes = await Self.probeViaJumpCredential(viaAlias: ghost.viaAlias, targetAlias: ghost.alias, group: probeGroup)
+                if case .reachable(let hopRtt) = hopRes {
+                    outcome = .jumpCredential(rttMs: hopRtt)
+                } else {
+                    outcome = .failed(reason)
+                }
+            case .unknown, .probing:
+                outcome = .failed("探测被取消")
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                _ = self.stoppingGroups.removeValue(forKey: probeGroup.token)
+                switch outcome {
+                case .proxyJump(let rtt):
+                    var persisted = false
+                    if persistToConfig {
+                        do {
+                            try RetunnelSSHConfigSync.upsertManagedHost(
+                                alias: ghost.alias,
+                                hostName: ghost.hostName,
+                                user: ghost.user,
+                                port: ghost.port,
+                                proxyJump: ghost.viaAlias,
+                                mainConfigURL: self.configURL
+                            )
+                            persisted = true
+                        } catch {
+                            self.showNotice("已临时激活 \(ghost.alias)，但写入 retunnel.conf 失败：\(error.localizedDescription)", autoDismissAfter: 4.5)
+                        }
+                    }
+                    let node = SSHNode(
+                        id: ghost.alias,
+                        alias: ghost.alias,
+                        displayName: ghost.alias,
+                        hostName: ghost.hostName,
+                        user: ghost.user,
+                        port: ghost.port,
+                        proxyJumpChain: [ghost.viaAlias],
+                        isLocal: false,
+                        accessMode: .activatedProxyJump(viaAlias: ghost.viaAlias, persisted: persisted)
+                    )
+                    self.activatedRecords[node.id] = (node: node, ghost: ghost)
+                    self.ghostHosts.removeAll { $0.id == ghost.id }
+                    self.ghostStates.removeValue(forKey: ghost.id)
+                    self.probeStates[node.id] = .reachable(rttMs: rtt)
+                    self.rebuildEffectiveTopology()
+                    self.showNotice(
+                        persisted
+                            ? "已激活 \(ghost.alias) 并同步到 ~/.ssh/retunnel.conf（终端也可直接 ssh \(ghost.alias)）"
+                            : "已激活借道机 \(ghost.alias)（经 \(ghost.viaDisplayName) 直通 · \(rtt)ms）",
+                        autoDismissAfter: 4.5
+                    )
+
+                case .jumpCredential(let rtt):
+                    let node = SSHNode(
+                        id: ghost.alias,
+                        alias: ghost.alias,
+                        displayName: ghost.alias,
+                        hostName: ghost.hostName,
+                        user: ghost.user,
+                        port: ghost.port,
+                        proxyJumpChain: [ghost.viaAlias],
+                        isLocal: false,
+                        accessMode: .activatedJumpCredential(viaAlias: ghost.viaAlias)
+                    )
+                    self.activatedRecords[node.id] = (node: node, ghost: ghost)
+                    self.ghostHosts.removeAll { $0.id == ghost.id }
+                    self.ghostStates.removeValue(forKey: ghost.id)
+                    self.probeStates[node.id] = .reachable(rttMs: rtt)
+                    self.rebuildEffectiveTopology()
+                    self.showNotice("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持作为被连目标或直接终端登录）", autoDismissAfter: 5.0)
+
+                case .failed(let reason):
+                    self.ghostStates[ghost.id] = .failed(reason)
+                    self.showNotice("激活 \(ghost.alias) 失败：\(reason)", autoDismissAfter: 4.5)
+                }
+            }
+        }
+    }
+
+    public func deactivateNode(id: String) {
+        // Disconnect any active relays referencing this node
+        let affected = links.filter { $0.consumerId == id || $0.providerId == id }.map(\.id)
+        for lid in affected {
+            disconnect(linkId: lid)
+        }
+        guard let rec = activatedRecords.removeValue(forKey: id) else { return }
+        if case .activatedProxyJump(_, let persisted) = rec.node.accessMode, persisted {
+            try? RetunnelSSHConfigSync.removeManagedHost(alias: rec.node.alias)
+        }
+        probeStates.removeValue(forKey: id)
+        rebuildEffectiveTopology()
+        if !ghostHosts.contains(where: { $0.id == rec.ghost.id }) {
+            ghostHosts.append(rec.ghost)
+        }
+        showNotice("已取消激活 \(rec.node.displayName)，已恢复为外围虚线节点", autoDismissAfter: 3.5)
+    }
+
     // MARK: - Pure OpenSSH Worker (Nonisolated)
+
+    private nonisolated static func sshTargetArgs(for node: SSHNode) -> [String] {
+        switch node.accessMode {
+        case .nativeConfig:
+            return ["--", node.alias]
+        case .activatedProxyJump(let viaAlias, let persisted):
+            if persisted {
+                return ["--", node.alias]
+            }
+            var args = ["-J", viaAlias, "-p", "\(node.port)"]
+            if let u = node.user?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                args += ["-l", u]
+            }
+            args += ["--", node.hostName ?? node.alias]
+            return args
+        case .activatedJumpCredential(let viaAlias):
+            return ["--", viaAlias]
+        }
+    }
+
+    private nonisolated static func shellSSHCommand(for node: SSHNode) -> String {
+        func q(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+        switch node.accessMode {
+        case .nativeConfig:
+            return "/usr/bin/ssh -- \(q(node.alias))"
+        case .activatedProxyJump(let viaAlias, let persisted):
+            if persisted {
+                return "/usr/bin/ssh -- \(q(node.alias))"
+            }
+            var parts = ["/usr/bin/ssh", "-J", q(viaAlias), "-p", "\(node.port)"]
+            if let u = node.user?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                parts += ["-l", q(u)]
+            }
+            parts += ["--", q(node.hostName ?? node.alias)]
+            return parts.joined(separator: " ")
+        case .activatedJumpCredential(let viaAlias):
+            return "/usr/bin/ssh -t -- \(q(viaAlias)) ssh -- \(q(node.alias))"
+        }
+    }
 
     private nonisolated static func baseSSHArgs() -> [String] {
         [
@@ -732,7 +1075,88 @@ public final class RetunnelController: ObservableObject {
         ]
     }
 
-    private nonisolated static func probeSingleNode(alias: String, group: ActiveProcessGroup) async -> NodeProbeState {
+    private nonisolated static func fetchOuterHosts(
+        from viaNode: SSHNode,
+        existingNodes: [SSHNode],
+        group: ActiveProcessGroup
+    ) async -> [DiscoveredGhostHost] {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=4",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "Tunnel=no",
+            "-o", "ForkAfterAuthentication=no",
+            "-o", "NumberOfPasswordPrompts=0"
+        ] + sshTargetArgs(for: viaNode) + [
+            "cat ~/.ssh/config ~/.ssh/config.d/* 2>/dev/null || true"
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let outCollector = StderrCollector()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if d.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            outCollector.append(d)
+        }
+
+        do {
+            let launched = try group.launchAndRegister(proc)
+            guard launched else {
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                return []
+            }
+        } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            return []
+        }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while proc.isRunning && ContinuousClock.now < deadline {
+            if group.isCancelled {
+                proc.terminate()
+                outPipe.fileHandleForReading.readabilityHandler = nil
+                return []
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            try? await Task.sleep(nanoseconds: 120_000_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            return []
+        }
+
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        guard proc.terminationStatus == 0 else { return [] }
+
+        let configText = outCollector.snapshot()
+        guard !configText.isEmpty else { return [] }
+        return RemoteHostDiscovery.parseDiscoveredHosts(
+            configText: configText,
+            viaNode: viaNode,
+            existingNodes: existingNodes
+        )
+    }
+
+    private nonisolated static func probeViaJumpCredential(
+        viaAlias: String,
+        targetAlias: String,
+        group: ActiveProcessGroup
+    ) async -> NodeProbeState {
+        guard RemoteHostDiscovery.isSafeToken(viaAlias), RemoteHostDiscovery.isSafeToken(targetAlias) else {
+            return .unreachable("主机别名格式不合法")
+        }
         let start = ContinuousClock.now
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
@@ -746,7 +1170,69 @@ public final class RetunnelController: ObservableObject {
             "-o", "ForkAfterAuthentication=no",
             "-o", "NumberOfPasswordPrompts=0",
             "--",
-            alias,
+            viaAlias,
+            "ssh -o BatchMode=yes -o ConnectTimeout=4 -o NumberOfPasswordPrompts=0 -- \(targetAlias) exit 0"
+        ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        let collector = StderrCollector()
+        proc.standardError = errPipe
+        errPipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty { fh.readabilityHandler = nil; return }
+            collector.append(data)
+        }
+        do {
+            guard try group.launchAndRegister(proc) else {
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return .unknown
+            }
+        } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .unreachable(error.localizedDescription)
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(7))
+        while proc.isRunning && ContinuousClock.now < deadline {
+            if group.isCancelled {
+                proc.terminate()
+                errPipe.fileHandleForReading.readabilityHandler = nil
+                return .unknown
+            }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        if proc.isRunning {
+            proc.terminate()
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            return .unreachable("二级跳板探测超时")
+        }
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        errPipe.fileHandleForReading.readabilityHandler = nil
+        if proc.terminationStatus == 0 {
+            let dur = start.duration(to: .now)
+            let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
+            return .reachable(rttMs: ms)
+        }
+        return .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "跳板机无法免密连入目标"))
+    }
+
+    private nonisolated static func probeSingleNode(node: SSHNode, group: ActiveProcessGroup) async -> NodeProbeState {
+        if case .activatedJumpCredential(let viaAlias) = node.accessMode {
+            return await probeViaJumpCredential(viaAlias: viaAlias, targetAlias: node.alias, group: group)
+        }
+        let start = ContinuousClock.now
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        proc.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=4",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "Tunnel=no",
+            "-o", "ForkAfterAuthentication=no",
+            "-o", "NumberOfPasswordPrompts=0"
+        ] + sshTargetArgs(for: node) + [
             "exit 0"
         ]
         proc.standardInput = FileHandle.nullDevice
@@ -847,11 +1333,18 @@ public final class RetunnelController: ObservableObject {
 
             let leg1 = Process()
             leg1.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            leg1.arguments = baseSSHArgs() + [
-                "-L", "\(sockPath):127.0.0.1:\(provider.port)",
-                "--",
-                provider.alias
-            ]
+            if case .activatedJumpCredential(let viaAlias) = provider.accessMode {
+                // Pull provider's SSH TCP port straight across `viaAlias` without requiring provider's key on Mac
+                leg1.arguments = baseSSHArgs() + [
+                    "-L", "\(sockPath):\(provider.hostName ?? provider.alias):\(provider.port)",
+                    "--",
+                    viaAlias
+                ]
+            } else {
+                leg1.arguments = baseSSHArgs() + [
+                    "-L", "\(sockPath):127.0.0.1:\(provider.port)"
+                ] + sshTargetArgs(for: provider)
+            }
             leg1.standardInput = FileHandle.nullDevice
             leg1.standardOutput = FileHandle.nullDevice
             let leg1ErrPipe = Pipe()
@@ -957,10 +1450,8 @@ public final class RetunnelController: ObservableObject {
                 ]
             }
             args += [
-                "-R", "127.0.0.1:0:\(forwardTargetSpec)",
-                "--",
-                consumer.alias
-            ]
+                "-R", "127.0.0.1:0:\(forwardTargetSpec)"
+            ] + sshTargetArgs(for: consumer)
             leg2.arguments = args
             leg2.standardInput = FileHandle.nullDevice
             leg2.standardOutput = FileHandle.nullDevice

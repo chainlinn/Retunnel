@@ -15,12 +15,21 @@ struct TopologyCanvasView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var positions: [String: CGPoint] = [:]
+    @State private var ghostPositions: [String: CGPoint] = [:]
     @State private var depths: [String: Int] = [:]
     @State private var pinnedNodeIds = Set<String>()
     @State private var nodeDragOrigins: [String: CGPoint] = [:]
     @State private var canvasSize: CGSize = CGSize(width: 980, height: 640)
 
+    // Pan & Zoom camera state (Apple Freeform-style world navigation)
+    @State private var panOffset: CGSize = .zero
+    @State private var activePanDelta: CGSize = .zero
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var activeMagnify: CGFloat = 1.0
+
     @State private var selectedSourceId: String?
+    @State private var selectedGhostId: String?
+    @State private var persistActivatedToConfig: Bool = false
     @State private var draggingFromId: String?
     @State private var dragPoint: CGPoint?
     @State private var hoveredNodeId: String?
@@ -30,11 +39,28 @@ struct TopologyCanvasView: View {
     @State private var copiedTag: String?
 
     private let hubSize: CGFloat = 78
-    private let nodeWidth: CGFloat = 150
+    private let nodeWidth: CGFloat = 152
     private let nodeHeight: CGFloat = 50
+    private let ghostWidth: CGFloat = 150
+    private let ghostHeight: CGFloat = 46
 
     private var emerald: Color { Color(red: 0.14, green: 0.78, blue: 0.56) }
     private var cyanAccent: Color { Color(red: 0.16, green: 0.68, blue: 0.94) }
+
+    private var effectivePan: CGSize {
+        CGSize(
+            width: panOffset.width + activePanDelta.width,
+            height: panOffset.height + activePanDelta.height
+        )
+    }
+
+    private var effectiveScale: CGFloat {
+        min(1.60, max(0.55, zoomScale * activeMagnify))
+    }
+
+    private var isCameraTransformed: Bool {
+        abs(panOffset.width) > 2 || abs(panOffset.height) > 2 || abs(zoomScale - 1.0) > 0.02
+    }
 
     var body: some View {
         let _ = controller.displayTick
@@ -48,54 +74,91 @@ struct TopologyCanvasView: View {
             let center = canvasCenter(for: geo.size)
             let radii = orbitalRadii(for: geo.size)
             let hasOuterRing = depths.values.contains { $0 >= 2 }
+            let hasGhostRing = !controller.ghostHosts.isEmpty
 
             ZStack {
-                // Full-bleed Apple spatial backdrop + subtle concentric radar orbits
-                spatialBackdrop(center: center, radii: radii, hasOuterRing: hasOuterRing)
+                // Fixed ambient backdrop + pan/zoom gesture catcher on empty canvas
+                viewportBackdrop(center: center, radii: radii)
                     .contentShape(Rectangle())
+                    .onTapGesture(count: 2) {
+                        resetCameraAndLayout(resetPins: false)
+                    }
                     .onTapGesture {
                         withAnimation(.snappy(duration: 0.22)) {
                             clearTransientSelection()
                         }
                     }
+                    .gesture(
+                        DragGesture(minimumDistance: 3, coordinateSpace: .named("viewport"))
+                            .onChanged { value in
+                                activePanDelta = value.translation
+                            }
+                            .onEnded { value in
+                                panOffset = CGSize(
+                                    width: panOffset.width + value.translation.width,
+                                    height: panOffset.height + value.translation.height
+                                )
+                                activePanDelta = .zero
+                            }
+                    )
 
-                // Layer 1: Quiet forward SSH reachability curves radiating from center
-                staticEdgesLayer
+                // Pannable + Zoomable World Layer
+                ZStack {
+                    // Orbital radar rings + infinite-feel dot matrix
+                    worldOrbitsAndGrid(center: center, radii: radii, hasOuterRing: hasOuterRing, hasGhostRing: hasGhostRing)
+                        .allowsHitTesting(false)
 
-                // Layer 2: Luminous static reverse tunnel arcs with crisp arrowheads
-                staticReverseArcsLayer(nowMono: nowMono)
+                    // Layer 1: Quiet forward SSH reachability curves
+                    staticEdgesLayer
 
-                // Layer 2b: Lightweight animated pulse ONLY while a relay is handshaking
-                if hasConnecting && !reduceMotion {
-                    connectingArcsLayer
-                }
+                    // Layer 1b: Faint dashed discovery edges leading to outer ghost machines
+                    ghostEdgesLayer
 
-                // Layer 3: Live elastic drag-to-connect arc
-                if let fromId = draggingFromId, let start = positions[fromId], let end = dragPoint {
-                    liveDragArc(from: start, to: end, isOverTarget: hoveredNodeId != nil)
-                }
+                    // Layer 2: Luminous static reverse tunnel arcs with crisp arrowheads
+                    staticReverseArcsLayer(nowMono: nowMono)
 
-                // Layer 4: Radial nodes (Central Mac Hub + Orbiting Satellite Glass Pills)
-                ForEach(controller.topology.nodes) { node in
-                    if let pos = positions[node.id] {
-                        if node.isLocal {
-                            centerHubNode(node: node, pos: pos)
-                        } else {
-                            satelliteNodeCard(node: node, pos: pos)
+                    // Layer 2b: Lightweight animated pulse ONLY while a relay is handshaking
+                    if hasConnecting && !reduceMotion {
+                        connectingArcsLayer
+                    }
+
+                    // Layer 3: Live elastic drag-to-connect arc
+                    if let fromId = draggingFromId, let start = positions[fromId], let end = dragPoint {
+                        liveDragArc(from: start, to: end, isOverTarget: hoveredNodeId != nil)
+                    }
+
+                    // Layer 4: Outer discoverable dashed/blurred ghost relay nodes
+                    ForEach(controller.ghostHosts) { ghost in
+                        if let pos = ghostPositions[ghost.id] {
+                            ghostNodeCard(ghost: ghost, pos: pos)
+                        }
+                    }
+
+                    // Layer 5: Solid radial nodes (Central Mac Hub + Orbiting Satellite Glass Pills)
+                    ForEach(controller.topology.nodes) { node in
+                        if let pos = positions[node.id] {
+                            if node.isLocal {
+                                centerHubNode(node: node, pos: pos)
+                            } else {
+                                satelliteNodeCard(node: node, pos: pos)
+                            }
+                        }
+                    }
+
+                    // Layer 6: Floating midpoint tunnel pills (clickable to inspect)
+                    ForEach(controller.links) { link in
+                        if let from = positions[link.consumerId], let to = positions[link.providerId] {
+                            let mid = arcMidpoint(from: from, to: to, lift: Self.arcLift)
+                            arcPill(link: link, nowMono: nowMono)
+                                .position(mid)
                         }
                     }
                 }
+                .coordinateSpace(name: "world")
+                .scaleEffect(effectiveScale, anchor: .center)
+                .offset(effectivePan)
 
-                // Layer 5: Floating midpoint tunnel pills (clickable to inspect)
-                ForEach(controller.links) { link in
-                    if let from = positions[link.consumerId], let to = positions[link.providerId] {
-                        let mid = arcMidpoint(from: from, to: to, lift: Self.arcLift)
-                        arcPill(link: link, nowMono: nowMono)
-                            .position(mid)
-                    }
-                }
-
-                // Layer 6: Floating Apple Liquid-Glass HUD Chrome (Top Bar + Bottom Dock)
+                // Fixed Apple Liquid-Glass HUD Chrome (Top Bar + Bottom Dock + Bottom-Right Zoom Pill)
                 VStack(spacing: 0) {
                     floatingTopHUD
                         .padding(.top, 12)
@@ -104,12 +167,31 @@ struct TopologyCanvasView: View {
 
                     Spacer()
 
-                    bottomFloatingDock(nowMono: nowMono)
-                        .padding(.bottom, 18)
+                    ZStack(alignment: .bottomTrailing) {
+                        HStack {
+                            Spacer(minLength: 0)
+                            bottomFloatingDock(nowMono: nowMono)
+                            Spacer(minLength: 0)
+                        }
                         .padding(.horizontal, 22)
+
+                        zoomControlCapsule
+                            .padding(.trailing, 16)
+                    }
+                    .padding(.bottom, 18)
                 }
             }
-            .coordinateSpace(name: "canvas")
+            .coordinateSpace(name: "viewport")
+            .simultaneousGesture(
+                MagnificationGesture()
+                    .onChanged { value in
+                        activeMagnify = value
+                    }
+                    .onEnded { value in
+                        zoomScale = min(1.60, max(0.55, zoomScale * value))
+                        activeMagnify = 1.0
+                    }
+            )
             .onExitCommand {
                 withAnimation(.snappy(duration: 0.2)) {
                     clearTransientSelection()
@@ -124,14 +206,17 @@ struct TopologyCanvasView: View {
                 if pinnedNodeIds.isEmpty {
                     recomputeRadialLayout(in: newSize, force: true)
                 } else {
-                    // Keep central hub anchored and clamp pinned nodes cleanly
                     positions[SSHNode.localNodeID] = canvasCenter(for: newSize)
-                    clampPositions(to: newSize)
+                    recomputeGhostPositions(in: newSize)
                 }
             }
             .onChange(of: controller.topology) { _, _ in
-                clearTransientSelection()
-                recomputeRadialLayout(in: canvasSize, force: true)
+                recomputeRadialLayout(in: canvasSize, force: false)
+            }
+            .onChange(of: controller.ghostHosts) { _, _ in
+                withAnimation(.spring(response: 0.45, dampingFraction: 0.84)) {
+                    recomputeGhostPositions(in: canvasSize)
+                }
             }
         }
         .ignoresSafeArea(.container, edges: .top)
@@ -139,6 +224,7 @@ struct TopologyCanvasView: View {
 
     private func clearTransientSelection() {
         selectedSourceId = nil
+        selectedGhostId = nil
         selectedLinkId = nil
         pendingDraft = nil
         draggingFromId = nil
@@ -146,11 +232,23 @@ struct TopologyCanvasView: View {
         hoveredNodeId = nil
     }
 
-    // MARK: - Spatial Apple Backdrop & Concentric Orbits
+    private func resetCameraAndLayout(resetPins: Bool) {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.84)) {
+            panOffset = .zero
+            activePanDelta = .zero
+            zoomScale = 1.0
+            activeMagnify = 1.0
+            if resetPins {
+                pinnedNodeIds.removeAll()
+                recomputeRadialLayout(in: canvasSize, force: true)
+            }
+        }
+    }
 
-    private func spatialBackdrop(center: CGPoint, radii: (r1: CGSize, r2: CGSize), hasOuterRing: Bool) -> some View {
+    // MARK: - Spatial Apple Backdrop & Concentric Radar Orbits
+
+    private func viewportBackdrop(center: CGPoint, radii: (r1: CGSize, r2: CGSize, r3: CGSize)) -> some View {
         ZStack {
-            // Subtle adaptive depth canvas
             if colorScheme == .dark {
                 LinearGradient(
                     colors: [
@@ -171,67 +269,84 @@ struct TopologyCanvasView: View {
                 )
             }
 
-            // Whisper-soft radial center luminescence behind This Mac
             RadialGradient(
                 colors: [
-                    (controller.activeLinks.isEmpty ? cyanAccent : emerald).opacity(colorScheme == .dark ? 0.14 : 0.09),
+                    (controller.activeLinks.isEmpty ? cyanAccent : emerald).opacity(colorScheme == .dark ? 0.13 : 0.085),
                     Color.clear
                 ],
                 center: UnitPoint(
-                    x: max(0.01, min(0.99, center.x / max(1, canvasSize.width))),
-                    y: max(0.01, min(0.99, center.y / max(1, canvasSize.height)))
+                    x: max(0.05, min(0.95, (center.x + effectivePan.width) / max(1, canvasSize.width))),
+                    y: max(0.05, min(0.95, (center.y + effectivePan.height) / max(1, canvasSize.height)))
                 ),
                 startRadius: 10,
-                endRadius: max(radii.r1.width, radii.r1.height) * 1.15
+                endRadius: max(radii.r1.width, radii.r1.height) * 1.25 * effectiveScale
+            )
+        }
+    }
+
+    private func worldOrbitsAndGrid(center: CGPoint, radii: (r1: CGSize, r2: CGSize, r3: CGSize), hasOuterRing: Bool, hasGhostRing: Bool) -> some View {
+        Canvas { ctx, size in
+            // Extended dot field so panning feels boundless like Apple Freeform
+            let step: CGFloat = 28
+            let pad: CGFloat = 420
+            var dots = Path()
+            var y: CGFloat = -pad
+            while y < size.height + pad {
+                var x: CGFloat = -pad
+                while x < size.width + pad {
+                    dots.addEllipse(in: CGRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6))
+                    x += step
+                }
+                y += step
+            }
+            ctx.fill(dots, with: .color(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.052)))
+
+            // Ring 1 (Direct SSH hosts orbit)
+            let ring1Rect = CGRect(
+                x: center.x - radii.r1.width,
+                y: center.y - radii.r1.height,
+                width: radii.r1.width * 2,
+                height: radii.r1.height * 2
+            )
+            ctx.stroke(
+                Path(ellipseIn: ring1Rect),
+                with: .color(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.075)),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 6])
             )
 
-            // Batched dot matrix + precision concentric orbital rings (zero per-frame overhead)
-            Canvas { ctx, size in
-                let step: CGFloat = 28
-                var dots = Path()
-                var y: CGFloat = 14
-                while y < size.height {
-                    var x: CGFloat = 14
-                    while x < size.width {
-                        dots.addEllipse(in: CGRect(x: x - 0.8, y: y - 0.8, width: 1.6, height: 1.6))
-                        x += step
-                    }
-                    y += step
-                }
-                ctx.fill(dots, with: .color(Color.primary.opacity(colorScheme == .dark ? 0.06 : 0.055)))
-
-                // Ring 1 (Direct SSH hosts orbit)
-                let ring1Rect = CGRect(
-                    x: center.x - radii.r1.width,
-                    y: center.y - radii.r1.height,
-                    width: radii.r1.width * 2,
-                    height: radii.r1.height * 2
+            // Ring 2 (ProxyJump downstream orbit)
+            if hasOuterRing || hasGhostRing {
+                let ring2Rect = CGRect(
+                    x: center.x - radii.r2.width,
+                    y: center.y - radii.r2.height,
+                    width: radii.r2.width * 2,
+                    height: radii.r2.height * 2
                 )
                 ctx.stroke(
-                    Path(ellipseIn: ring1Rect),
-                    with: .color(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.075)),
-                    style: StrokeStyle(lineWidth: 1, dash: [4, 6])
+                    Path(ellipseIn: ring2Rect),
+                    with: .color(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.055)),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 8])
                 )
+            }
 
-                // Ring 2 (ProxyJump downstream orbit)
-                if hasOuterRing {
-                    let ring2Rect = CGRect(
-                        x: center.x - radii.r2.width,
-                        y: center.y - radii.r2.height,
-                        width: radii.r2.width * 2,
-                        height: radii.r2.height * 2
-                    )
-                    ctx.stroke(
-                        Path(ellipseIn: ring2Rect),
-                        with: .color(Color.primary.opacity(colorScheme == .dark ? 0.055 : 0.055)),
-                        style: StrokeStyle(lineWidth: 1, dash: [3, 8])
-                    )
-                }
+            // Ring 3 (Outer radar ghost orbit when both Ring 2 & ghosts are present)
+            if hasOuterRing && hasGhostRing {
+                let ring3Rect = CGRect(
+                    x: center.x - radii.r3.width,
+                    y: center.y - radii.r3.height,
+                    width: radii.r3.width * 2,
+                    height: radii.r3.height * 2
+                )
+                ctx.stroke(
+                    Path(ellipseIn: ring3Rect),
+                    with: .color(cyanAccent.opacity(colorScheme == .dark ? 0.08 : 0.09)),
+                    style: StrokeStyle(lineWidth: 1, dash: [2, 9])
+                )
             }
         }
     }
 
-    // MARK: - Floating Apple Top HUD
+    // MARK: - Floating Apple Top HUD & Zoom Capsule
 
     private var floatingTopHUD: some View {
         HStack(spacing: 10) {
@@ -253,6 +368,15 @@ struct TopologyCanvasView: View {
                 Text("\(max(0, controller.topology.nodes.count - 1)) 台主机")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(.secondary)
+
+                if !controller.ghostHosts.isEmpty {
+                    Text("+\(controller.ghostHosts.count) 可激活")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(cyanAccent)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 2)
+                        .background(cyanAccent.opacity(0.13), in: Capsule())
+                }
 
                 if !controller.activeLinks.isEmpty {
                     HStack(spacing: 4) {
@@ -305,6 +429,17 @@ struct TopologyCanvasView: View {
 
                 HStack(spacing: 2) {
                     hudIconButton(
+                        title: controller.isDiscovering ? "扫描中" : "发现外围",
+                        systemImage: "antenna.radiowaves.left.and.right",
+                        isSpinning: controller.isDiscovering,
+                        disabled: controller.isDiscovering
+                    ) {
+                        controller.discoverOuterHosts(silentIfEmpty: false)
+                    }
+
+                    Divider().frame(height: 13).opacity(0.35)
+
+                    hudIconButton(
                         title: controller.isProbing ? "探测中" : "测连通",
                         systemImage: "waveform.path.ecg",
                         isSpinning: controller.isProbing,
@@ -316,20 +451,14 @@ struct TopologyCanvasView: View {
                     Divider().frame(height: 13).opacity(0.35)
 
                     hudIconButton(title: "刷新", systemImage: "arrow.clockwise") {
-                        pinnedNodeIds.removeAll()
                         controller.reloadConfig()
-                        withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
-                            recomputeRadialLayout(in: canvasSize, force: true)
-                        }
+                        resetCameraAndLayout(resetPins: true)
                     }
 
-                    if !pinnedNodeIds.isEmpty {
+                    if !pinnedNodeIds.isEmpty || isCameraTransformed {
                         Divider().frame(height: 13).opacity(0.35)
                         hudIconButton(title: "归位", systemImage: "scope") {
-                            pinnedNodeIds.removeAll()
-                            withAnimation(.spring(response: 0.45, dampingFraction: 0.82)) {
-                                recomputeRadialLayout(in: canvasSize, force: true)
-                            }
+                            resetCameraAndLayout(resetPins: true)
                         }
                     }
                 }
@@ -367,6 +496,56 @@ struct TopologyCanvasView: View {
         }
     }
 
+    private var zoomControlCapsule: some View {
+        HStack(spacing: 2) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    zoomScale = max(0.55, zoomScale - 0.15)
+                }
+            } label: {
+                Image(systemName: "minus")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("缩小画布")
+
+            Button {
+                resetCameraAndLayout(resetPins: false)
+            } label: {
+                Text("\(Int((effectiveScale * 100).rounded()))%")
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 38)
+            }
+            .buttonStyle(.plain)
+            .help("重置居中与 100% 缩放（也可双击画布空白处）")
+
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    zoomScale = min(1.60, zoomScale + 0.15)
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help("放大画布")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .background(.ultraThinMaterial, in: Capsule())
+        .overlay(
+            Capsule()
+                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.8)
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.22 : 0.06), radius: 8, y: 2)
+    }
+
     private func hudIconButton(
         title: String,
         systemImage: String,
@@ -394,7 +573,7 @@ struct TopologyCanvasView: View {
         .disabled(disabled)
     }
 
-    // MARK: - Radial Edges & Reverse Tunnel Arcs
+    // MARK: - Radial Edges, Ghost Edges & Reverse Tunnel Arcs
 
     private var staticEdgesLayer: some View {
         Canvas { ctx, _ in
@@ -405,13 +584,39 @@ struct TopologyCanvasView: View {
                 let trimmedTo = trimPoint(from: to, toward: from, nodeId: edge.to)
                 var path = Path()
                 path.move(to: trimmedFrom)
-                // Gentle radial curve
                 let mid = CGPoint(x: (trimmedFrom.x + trimmedTo.x) / 2, y: (trimmedFrom.y + trimmedTo.y) / 2)
                 path.addQuadCurve(to: trimmedTo, control: mid)
                 ctx.stroke(
                     path,
                     with: .color(lineColor),
                     style: StrokeStyle(lineWidth: 1.25, lineCap: .round)
+                )
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var ghostEdgesLayer: some View {
+        Canvas { ctx, _ in
+            for ghost in controller.ghostHosts {
+                guard let from = positions[ghost.viaNodeId], let to = ghostPositions[ghost.id] else { continue }
+                let isSelected = selectedGhostId == ghost.id
+                let isActivating: Bool = {
+                    if case .activating = controller.ghostStates[ghost.id] { return true }
+                    return false
+                }()
+                let start = trimPoint(from: from, toward: to, nodeId: ghost.viaNodeId)
+                let end = trimRectPoint(from: to, toward: from, width: ghostWidth, height: ghostHeight, extraGap: 4)
+                var path = Path()
+                path.move(to: start)
+                path.addLine(to: end)
+                let strokeColor: Color = (isSelected || isActivating)
+                    ? cyanAccent.opacity(0.62)
+                    : Color.primary.opacity(colorScheme == .dark ? 0.17 : 0.15)
+                ctx.stroke(
+                    path,
+                    with: .color(strokeColor),
+                    style: StrokeStyle(lineWidth: (isSelected || isActivating) ? 1.5 : 1.1, lineCap: .round, dash: [4, 5])
                 )
             }
         }
@@ -450,7 +655,6 @@ struct TopologyCanvasView: View {
                     endColor = .gray
                 }
 
-                // Ambient glow halo for active relays
                 if link.state == .active {
                     ctx.stroke(
                         path,
@@ -469,7 +673,6 @@ struct TopologyCanvasView: View {
                     : StrokeStyle(lineWidth: 2.0, lineCap: .round, dash: [6, 5])
                 ctx.stroke(path, with: shading, style: style)
 
-                // Crisp filled arrowhead pointing into the provider node
                 let arrow = arrowheadPath(tip: end, control: ctrl, length: isSelected ? 10 : 8.5, halfWidth: isSelected ? 5.2 : 4.4)
                 ctx.fill(arrow, with: .color(endColor.opacity(isSelected ? 1.0 : 0.94)))
             }
@@ -526,6 +729,90 @@ struct TopologyCanvasView: View {
         .allowsHitTesting(false)
     }
 
+    // MARK: - Outer Discoverable Dashed & Blurred Ghost Relay Node
+
+    @ViewBuilder
+    private func ghostNodeCard(ghost: DiscoveredGhostHost, pos: CGPoint) -> some View {
+        let isSelected = selectedGhostId == ghost.id
+        let isHovered = hoverCardId == ghost.id
+        let state = controller.ghostStates[ghost.id] ?? .idle
+        let isActivating: Bool = {
+            if case .activating = state { return true }
+            return false
+        }()
+        let isFailed: Bool = {
+            if case .failed = state { return true }
+            return false
+        }()
+
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill((isSelected || isActivating ? cyanAccent : Color.primary).opacity(0.08))
+                    .frame(width: 28, height: 28)
+                if isActivating {
+                    ProgressView().controlSize(.mini).scaleEffect(0.68)
+                } else {
+                    Image(systemName: "plus.circle.dashed")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(isSelected ? cyanAccent : (isFailed ? Color.orange : Color.secondary))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(ghost.alias)
+                    .font(.system(size: 12, weight: .medium, design: .rounded))
+                    .foregroundStyle(.primary.opacity(isSelected || isHovered ? 0.92 : 0.72))
+                    .lineLimit(1)
+                Text(ghost.subtitle.isEmpty ? "经 \(ghost.viaDisplayName)" : ghost.subtitle)
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+
+            Spacer(minLength: 2)
+
+            Image(systemName: "plus")
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundStyle(isSelected ? cyanAccent : .secondary)
+                .frame(width: 18, height: 18)
+                .background((isSelected ? cyanAccent : Color.primary).opacity(0.09), in: Circle())
+        }
+        .padding(.horizontal, 9)
+        .frame(width: ghostWidth, height: ghostHeight)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    isActivating ? cyanAccent
+                        : (isSelected ? cyanAccent.opacity(0.85)
+                            : (isFailed ? Color.orange.opacity(0.65)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.24 : 0.20))),
+                    style: StrokeStyle(lineWidth: (isSelected || isActivating) ? 1.5 : 1.1, dash: [5, 4])
+                )
+        )
+        // Soft ethereal radar mist feel: slightly translucent & softly blurred until hovered/selected
+        .opacity(isSelected || isActivating ? 0.96 : (isHovered ? 0.88 : 0.60))
+        .blur(radius: (isSelected || isActivating || isHovered) ? 0 : 0.45)
+        .scaleEffect(isSelected ? 1.04 : (isHovered ? 1.02 : 0.98))
+        .animation(.spring(response: 0.26, dampingFraction: 0.80), value: isSelected)
+        .animation(.easeOut(duration: 0.16), value: isHovered)
+        .help("经由 \(ghost.viaDisplayName) 发现的外围主机 \(ghost.alias) — 点击预览并激活借道")
+        .onHover { inside in
+            hoverCardId = inside ? ghost.id : (hoverCardId == ghost.id ? nil : hoverCardId)
+        }
+        .onTapGesture {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                selectedSourceId = nil
+                selectedLinkId = nil
+                pendingDraft = nil
+                selectedGhostId = (selectedGhostId == ghost.id) ? nil : ghost.id
+            }
+        }
+        .position(pos)
+    }
+
     // MARK: - Central Mac Hub Medallion
 
     @ViewBuilder
@@ -537,7 +824,6 @@ struct TopologyCanvasView: View {
 
         VStack(spacing: 7) {
             ZStack {
-                // Soft ambient halo ring
                 Circle()
                     .fill(
                         RadialGradient(
@@ -552,7 +838,6 @@ struct TopologyCanvasView: View {
                     )
                     .frame(width: hubSize * 1.48, height: hubSize * 1.48)
 
-                // Frosted Apple medallion disc
                 Circle()
                     .fill(.regularMaterial)
                     .frame(width: hubSize, height: hubSize)
@@ -589,7 +874,6 @@ struct TopologyCanvasView: View {
                     )
                     .scaleEffect(isDropTarget ? 1.08 : (isHovered ? 1.03 : 1.0))
 
-                // Live local status dot on bottom-right rim
                 Circle()
                     .fill(emerald)
                     .frame(width: 10, height: 10)
@@ -597,7 +881,6 @@ struct TopologyCanvasView: View {
                     .offset(x: hubSize * 0.33, y: hubSize * 0.33)
             }
 
-            // Crisp floating label pill beneath hub
             VStack(spacing: 1) {
                 Text(node.displayName)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
@@ -640,7 +923,6 @@ struct TopologyCanvasView: View {
         let isMultiHop = !node.proxyJumpChain.isEmpty
 
         HStack(spacing: 9) {
-            // Circular Apple glyph medallion
             ZStack {
                 Circle()
                     .fill(
@@ -659,11 +941,20 @@ struct TopologyCanvasView: View {
             }
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Text(node.displayName)
                         .font(.system(size: 12.5, weight: .semibold, design: .rounded))
                         .lineLimit(1)
-                    probeBadge(probe)
+                    if let badge = node.accessMode.shortBadge {
+                        Text(badge)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(cyanAccent)
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1)
+                            .background(cyanAccent.opacity(0.14), in: Capsule())
+                    } else {
+                        probeBadge(probe)
+                    }
                 }
                 if !node.subtitle.isEmpty {
                     Text(node.subtitle)
@@ -695,8 +986,9 @@ struct TopologyCanvasView: View {
                 .strokeBorder(
                     isDropTarget ? emerald
                         : ((isSelected || isDraggingThis) ? cyanAccent
-                            : (isHovered ? Color.primary.opacity(0.24)
-                                : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10))),
+                            : (node.accessMode.isActivatedGhost ? cyanAccent.opacity(0.35)
+                                : (isHovered ? Color.primary.opacity(0.24)
+                                    : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10)))),
                     lineWidth: (isDropTarget || isSelected || isDraggingThis) ? 2 : 0.9
                 )
         )
@@ -711,6 +1003,23 @@ struct TopologyCanvasView: View {
         .animation(.spring(response: 0.25, dampingFraction: 0.78), value: isDropTarget)
         .animation(.easeOut(duration: 0.14), value: isHovered)
         .help(nodeTooltip(node: node, probe: probe))
+        .contextMenu {
+            Button {
+                controller.openNodeTerminal(node: node)
+            } label: {
+                Label("在终端打开 \(node.displayName)", systemImage: "terminal")
+            }
+            if node.accessMode.isActivatedGhost {
+                Divider()
+                Button(role: .destructive) {
+                    withAnimation(.spring(response: 0.35, dampingFraction: 0.84)) {
+                        controller.deactivateNode(id: node.id)
+                    }
+                } label: {
+                    Label("取消激活借道", systemImage: "minus.circle")
+                }
+            }
+        }
         .onHover { inside in
             hoverCardId = inside ? node.id : (hoverCardId == node.id ? nil : hoverCardId)
         }
@@ -719,9 +1028,9 @@ struct TopologyCanvasView: View {
                 handleNodeTap(node)
             }
         }
-        // Effortless primary drag = draw reverse SSH arc! Hold Option (⌥) + drag = reposition node.
+        // Primary drag in world space = draw reverse SSH arc; Option (⌥) + drag = reposition node
         .gesture(
-            DragGesture(minimumDistance: 5, coordinateSpace: .named("canvas"))
+            DragGesture(minimumDistance: 5, coordinateSpace: .named("world"))
                 .onChanged { value in
                     let isOptionHeld = NSEvent.modifierFlags.contains(.option)
                     if isOptionHeld && draggingFromId == nil {
@@ -729,12 +1038,14 @@ struct TopologyCanvasView: View {
                         if nodeDragOrigins[node.id] == nil {
                             nodeDragOrigins[node.id] = origin
                         }
-                        let nx = min(max(nodeWidth / 2 + 20, origin.x + value.translation.width), max(nodeWidth + 40, canvasSize.width - nodeWidth / 2 - 20))
-                        let ny = min(max(nodeHeight / 2 + 60, origin.y + value.translation.height), max(nodeHeight + 80, canvasSize.height - nodeHeight / 2 - 96))
-                        positions[node.id] = CGPoint(x: nx, y: ny)
+                        positions[node.id] = CGPoint(
+                            x: origin.x + value.translation.width,
+                            y: origin.y + value.translation.height
+                        )
                         pinnedNodeIds.insert(node.id)
                     } else if nodeDragOrigins[node.id] == nil {
                         selectedSourceId = nil
+                        selectedGhostId = nil
                         selectedLinkId = nil
                         pendingDraft = nil
                         draggingFromId = node.id
@@ -770,7 +1081,7 @@ struct TopologyCanvasView: View {
         } else {
             base = "\(node.displayName)（\(node.effectiveUser)@\(node.hostName ?? node.alias):\(node.port)）"
         }
-        return "\(base)\n直接拖拽到目标节点建立反向 SSH · 按住 ⌥ 拖动可移动位置"
+        return "\(base)\n直接拖线到目标建立反向 SSH · 按住 ⌥ 移动位置 · 右键可进终端或管理"
     }
 
     @ViewBuilder
@@ -808,6 +1119,7 @@ struct TopologyCanvasView: View {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                 pendingDraft = nil
                 selectedSourceId = nil
+                selectedGhostId = nil
                 selectedLinkId = (selectedLinkId == link.id) ? nil : link.id
             }
         } label: {
@@ -874,6 +1186,10 @@ struct TopologyCanvasView: View {
             .overlay(Capsule().strokeBorder(emerald.opacity(0.45), lineWidth: 1))
             .shadow(color: Color.black.opacity(0.14), radius: 12, y: 4)
             .transition(.scale(scale: 0.95).combined(with: .opacity))
+        } else if let gid = selectedGhostId,
+                  let ghost = controller.ghostHosts.first(where: { $0.id == gid }) {
+            ghostActivationCard(ghost: ghost)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
         } else if let draft = pendingDraft,
                   let consumer = controller.topology.node(id: draft.consumerId),
                   let provider = controller.topology.node(id: draft.providerId) {
@@ -884,7 +1200,6 @@ struct TopologyCanvasView: View {
             inspectorCard(link: link, nowMono: nowMono)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
         } else {
-            // Ultra-quiet single-line guide pill
             HStack(spacing: 7) {
                 if let srcId = selectedSourceId, let src = controller.topology.node(id: srcId) {
                     Circle().fill(cyanAccent).frame(width: 6, height: 6)
@@ -898,7 +1213,7 @@ struct TopologyCanvasView: View {
                 } else {
                     Image(systemName: "hand.draw")
                         .foregroundStyle(.secondary)
-                    Text("从任意节点直接拖线到目标建立免密反向 SSH · 按住 ⌥ 可拖动位置")
+                    Text("拖节点连线 · 拖空白处移动画布 · 点「发现外围」扫描可激活借道机")
                         .foregroundStyle(.secondary)
                 }
             }
@@ -911,6 +1226,120 @@ struct TopologyCanvasView: View {
                     .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.12 : 0.08), lineWidth: 0.7)
             )
         }
+    }
+
+    private func ghostActivationCard(ghost: DiscoveredGhostHost) -> some View {
+        let state = controller.ghostStates[ghost.id] ?? .idle
+        let isActivating: Bool = {
+            if case .activating = state { return true }
+            return false
+        }()
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(cyanAccent)
+                    Text("外围可激活借道机")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(cyanAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(cyanAccent.opacity(0.14), in: Capsule())
+
+                    Text(ghost.alias)
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+
+                    Text("经由 \(ghost.viaDisplayName)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+
+                    if !ghost.subtitle.isEmpty {
+                        Text("· \(ghost.subtitle)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                Toggle(isOn: $persistActivatedToConfig) {
+                    Text("同步到 ~/.ssh/retunnel.conf")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                .toggleStyle(.checkbox)
+                .disabled(isActivating)
+
+                Button("隐藏") {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        controller.dismissGhostHost(id: ghost.id)
+                        selectedGhostId = nil
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isActivating)
+
+                Button {
+                    controller.activateGhostHost(ghost, persistToConfig: persistActivatedToConfig)
+                } label: {
+                    HStack(spacing: 5) {
+                        if isActivating {
+                            ProgressView().controlSize(.mini).scaleEffect(0.75)
+                        } else {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 10.5))
+                        }
+                        Text(isActivating ? "探活激活中…" : "激活借道")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 5.5)
+                    .background(
+                        LinearGradient(colors: [cyanAccent, emerald], startPoint: .leading, endPoint: .trailing),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .foregroundStyle(.white)
+                }
+                .buttonStyle(.plain)
+                .disabled(isActivating)
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        selectedGhostId = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if case .failed(let reason) = state {
+                Text("激活未通过：\(reason)")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
+            } else {
+                Text("激活后将自动通过 \(ghost.viaDisplayName) 验证连通并点亮为实体节点，可直接拖线建反向通道或右键打开终端（默认仅内存生效，0 改动本地配置）")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 850)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(cyanAccent.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
+        )
+        .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 20, y: 8)
     }
 
     private func draftCard(draft: PendingDraft, consumer: SSHNode, provider: SSHNode) -> some View {
@@ -1120,7 +1549,6 @@ struct TopologyCanvasView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(.red)
             } else if let cmd = link.sshCommand, let scpCmd = link.scpCommand {
-                // Crystal-clear plain-Chinese next step so user never wonders WHERE to run the command!
                 HStack(spacing: 6) {
                     Text("下一步：")
                         .font(.system(size: 11.5, weight: .semibold))
@@ -1199,6 +1627,7 @@ struct TopologyCanvasView: View {
 
     private func handleNodeTap(_ node: SSHNode) {
         selectedLinkId = nil
+        selectedGhostId = nil
         if let srcId = selectedSourceId {
             if srcId == node.id {
                 selectedSourceId = nil
@@ -1220,6 +1649,7 @@ struct TopologyCanvasView: View {
     private func openDraft(consumerId: String, providerId: String) {
         guard consumerId != providerId else { return }
         selectedSourceId = nil
+        selectedGhostId = nil
         selectedLinkId = nil
         if consumerId == SSHNode.localNodeID {
             pendingDraft = PendingDraft(consumerId: providerId, providerId: SSHNode.localNodeID, ttl: .min30)
@@ -1228,7 +1658,6 @@ struct TopologyCanvasView: View {
         }
     }
 
-    /// Hit-test in reverse declaration order so topmost rendered card wins when overlapping.
     private func hitTestNode(at pt: CGPoint, excluding: String) -> String? {
         for node in controller.topology.nodes.reversed() where node.id != excluding {
             guard let pos = positions[node.id] else { continue }
@@ -1252,7 +1681,6 @@ struct TopologyCanvasView: View {
         return nil
     }
 
-    /// Constant positive signed lift ensures A->B and B->A always curve cleanly to opposite sides.
     private static let arcLift: CGFloat = 54
 
     private func arcControlPoint(from: CGPoint, to: CGPoint, lift: CGFloat) -> CGPoint {
@@ -1273,7 +1701,6 @@ struct TopologyCanvasView: View {
         )
     }
 
-    /// Trims a ray leaving `from` toward `toward` so lines & arrowheads terminate cleanly at the node rim.
     private func trimPoint(from: CGPoint, toward: CGPoint, nodeId: String, extraGap: CGFloat = 3) -> CGPoint {
         let dx = toward.x - from.x
         let dy = toward.y - from.y
@@ -1286,8 +1713,18 @@ struct TopologyCanvasView: View {
             let r = hubSize / 2 + extraGap
             return CGPoint(x: from.x + ux * r, y: from.y + uy * r)
         }
-        let hw = nodeWidth / 2 + extraGap
-        let hh = nodeHeight / 2 + extraGap
+        return trimRectPoint(from: from, toward: toward, width: nodeWidth, height: nodeHeight, extraGap: extraGap)
+    }
+
+    private func trimRectPoint(from: CGPoint, toward: CGPoint, width: CGFloat, height: CGFloat, extraGap: CGFloat) -> CGPoint {
+        let dx = toward.x - from.x
+        let dy = toward.y - from.y
+        let len = hypot(dx, dy)
+        guard len > 1 else { return from }
+        let ux = dx / len
+        let uy = dy / len
+        let hw = width / 2 + extraGap
+        let hh = height / 2 + extraGap
         let tx = abs(ux) > 0.001 ? hw / abs(ux) : .greatestFiniteMagnitude
         let ty = abs(uy) > 0.001 ? hh / abs(uy) : .greatestFiniteMagnitude
         let t = min(tx, ty)
@@ -1311,40 +1748,30 @@ struct TopologyCanvasView: View {
         return p
     }
 
-    // MARK: - Radial Concentric Layout Engine
+    // MARK: - Radial Concentric Layout Engine (with Outer Ghost Orbit)
 
     private func canvasCenter(for size: CGSize) -> CGPoint {
-        // Visually balanced center accounting for top HUD & bottom floating dock
         CGPoint(x: size.width * 0.5, y: size.height * 0.49)
     }
 
-    private func orbitalRadii(for size: CGSize) -> (r1: CGSize, r2: CGSize) {
+    private func orbitalRadii(for size: CGSize) -> (r1: CGSize, r2: CGSize, r3: CGSize) {
         let usableW = max(260, size.width - nodeWidth - 76)
         let usableH = max(220, size.height - nodeHeight - 170)
-        let hasOuter = depths.values.contains { $0 >= 2 }
-        let r1Scale: CGFloat = hasOuter ? 0.29 : 0.38
+        let hasOuter = depths.values.contains { $0 >= 2 } || !controller.ghostHosts.isEmpty
+        let r1Scale: CGFloat = hasOuter ? 0.28 : 0.37
         let r1 = CGSize(
-            width: min(max(135, usableW * r1Scale), hasOuter ? 255 : 330),
-            height: min(max(105, usableH * r1Scale), hasOuter ? 178 : 225)
+            width: min(max(135, usableW * r1Scale), hasOuter ? 240 : 320),
+            height: min(max(105, usableH * r1Scale), hasOuter ? 168 : 220)
         )
         let r2 = CGSize(
-            width: min(max(r1.width + 115, usableW * 0.48), 425),
-            height: min(max(r1.height + 85, usableH * 0.47), 275)
+            width: max(r1.width + 135, usableW * 0.47),
+            height: max(r1.height + 98, usableH * 0.46)
         )
-        return (r1, r2)
-    }
-
-    private func clampPositions(to size: CGSize) {
-        let minX = nodeWidth / 2 + 20
-        let maxX = max(minX, size.width - nodeWidth / 2 - 20)
-        let minY = nodeHeight / 2 + 60
-        let maxY = max(minY, size.height - nodeHeight / 2 - 96)
-        for (k, pt) in positions where k != SSHNode.localNodeID {
-            positions[k] = CGPoint(
-                x: min(max(minX, pt.x), maxX),
-                y: min(max(minY, pt.y), maxY)
-            )
-        }
+        let r3 = CGSize(
+            width: r2.width + 150,
+            height: r2.height + 110
+        )
+        return (r1, r2, r3)
     }
 
     private func recomputeRadialLayout(in size: CGSize, force: Bool) {
@@ -1361,7 +1788,6 @@ struct TopologyCanvasView: View {
             }
         }
 
-        // BFS depths from central This Mac
         var depthMap: [String: Int] = [localID: 0]
         var queue = [localID]
         var head = 0
@@ -1386,7 +1812,6 @@ struct TopologyCanvasView: View {
         var next = force ? [:] : positions
         next[localID] = center
 
-        // Subtree leaf weight so branches with children get proportional angular sectors
         func weight(of id: String, visited: Set<String> = []) -> CGFloat {
             if visited.contains(id) { return 1 }
             let kids = (childrenByParent[id] ?? []).filter { (depthMap[$0] ?? 1) > (depthMap[id] ?? 0) }
@@ -1399,14 +1824,13 @@ struct TopologyCanvasView: View {
         let ring1 = nodes.filter { !$0.isLocal && (depthMap[$0.id] ?? 1) == 1 }
         let totalWeight = max(1, ring1.reduce(CGFloat(0)) { $0 + weight(of: $1.id) })
 
-        // Choose harmonious starting angle depending on ring-1 node count
         let startAngle: CGFloat = {
             switch ring1.count {
             case 1: return 0
-            case 2: return 0           // Left & Right symmetric horizontal pair
-            case 3: return -.pi / 2    // Crisp Apple triangle (top + bottom-left + bottom-right)
-            case 4: return -.pi / 4    // Balanced 4-quadrant diamond/corners
-            default: return -.pi / 2   // Clockface from 12 o'clock
+            case 2: return 0
+            case 3: return -.pi / 2
+            case 4: return -.pi / 4
+            default: return -.pi / 2
             }
         }()
 
@@ -1426,7 +1850,6 @@ struct TopologyCanvasView: View {
             cursor += span
         }
 
-        // Place Ring 2+ (ProxyJump downstream) fanning smoothly along their parent's sector
         let outerNodes = nodes.filter { (depthMap[$0.id] ?? 0) >= 2 }
         var groupedByParent: [String: [SSHNode]] = [:]
         for n in outerNodes {
@@ -1436,7 +1859,7 @@ struct TopologyCanvasView: View {
 
         for (parentId, group) in groupedByParent {
             let parentAngle = angleByNode[parentId] ?? 0
-            let spread: CGFloat = min(0.55, max(0.32, 0.34 * CGFloat(group.count - 1)))
+            let spread: CGFloat = min(0.65, max(0.34, 0.36 * CGFloat(group.count - 1)))
             for (idx, node) in group.enumerated() {
                 let offset: CGFloat = group.count == 1
                     ? 0
@@ -1445,7 +1868,7 @@ struct TopologyCanvasView: View {
                 angleByNode[node.id] = theta
                 if force || !pinnedNodeIds.contains(node.id) || next[node.id] == nil {
                     let d = CGFloat(min(3, depthMap[node.id] ?? 2))
-                    let extra = d > 2 ? CGFloat(1.08) : CGFloat(1.0)
+                    let extra = d > 2 ? CGFloat(1.12) : CGFloat(1.0)
                     next[node.id] = CGPoint(
                         x: center.x + cos(theta) * radii.r2.width * extra,
                         y: center.y + sin(theta) * radii.r2.height * extra
@@ -1455,7 +1878,44 @@ struct TopologyCanvasView: View {
         }
 
         positions = next
-        clampPositions(to: size)
+        recomputeGhostPositions(in: size)
+    }
+
+    private func recomputeGhostPositions(in size: CGSize) {
+        let ghosts = controller.ghostHosts
+        guard !ghosts.isEmpty else {
+            ghostPositions = [:]
+            return
+        }
+        let center = canvasCenter(for: size)
+        let radii = orbitalRadii(for: size)
+        let hasSolidOuter = depths.values.contains { $0 >= 2 }
+
+        var byParent: [String: [DiscoveredGhostHost]] = [:]
+        for g in ghosts {
+            byParent[g.viaNodeId, default: []].append(g)
+        }
+
+        var nextGhosts: [String: CGPoint] = [:]
+        for (parentId, group) in byParent {
+            let parentPos = positions[parentId] ?? center
+            let parentDepth = depths[parentId] ?? 1
+            let baseAngle = atan2(parentPos.y - center.y, parentPos.x - center.x)
+            let orbit = (parentDepth >= 2 || hasSolidOuter) ? radii.r3 : radii.r2
+            let spread: CGFloat = min(0.88, max(0.36, 0.34 * CGFloat(group.count - 1)))
+
+            for (idx, ghost) in group.enumerated() {
+                let offset: CGFloat = group.count == 1
+                    ? 0
+                    : -spread / 2 + spread * CGFloat(idx) / CGFloat(max(1, group.count - 1))
+                let theta = baseAngle + offset
+                nextGhosts[ghost.id] = CGPoint(
+                    x: center.x + cos(theta) * orbit.width,
+                    y: center.y + sin(theta) * orbit.height
+                )
+            }
+        }
+        ghostPositions = nextGhosts
     }
 
     private func copy(_ value: String, tag: String) {

@@ -1,5 +1,26 @@
 import Foundation
 
+public enum NodeAccessMode: Equatable, Hashable, Sendable {
+    case nativeConfig
+    case activatedProxyJump(viaAlias: String, persisted: Bool)
+    case activatedJumpCredential(viaAlias: String)
+
+    public var isActivatedGhost: Bool {
+        switch self {
+        case .nativeConfig: return false
+        case .activatedProxyJump, .activatedJumpCredential: return true
+        }
+    }
+
+    public var shortBadge: String? {
+        switch self {
+        case .nativeConfig: return nil
+        case .activatedProxyJump(_, let persisted): return persisted ? "已同步" : "借道"
+        case .activatedJumpCredential: return "跳板凭证"
+        }
+    }
+}
+
 public struct SSHNode: Identifiable, Hashable, Sendable {
     public static let localNodeID = "__retunnel_local__"
 
@@ -11,6 +32,7 @@ public struct SSHNode: Identifiable, Hashable, Sendable {
     public let port: Int
     public let proxyJumpChain: [String]
     public let isLocal: Bool
+    public let accessMode: NodeAccessMode
 
     public init(
         id: String,
@@ -20,7 +42,8 @@ public struct SSHNode: Identifiable, Hashable, Sendable {
         user: String? = nil,
         port: Int = 22,
         proxyJumpChain: [String] = [],
-        isLocal: Bool = false
+        isLocal: Bool = false,
+        accessMode: NodeAccessMode = .nativeConfig
     ) {
         self.id = id
         self.alias = alias
@@ -30,6 +53,7 @@ public struct SSHNode: Identifiable, Hashable, Sendable {
         self.port = port
         self.proxyJumpChain = proxyJumpChain
         self.isLocal = isLocal
+        self.accessMode = accessMode
     }
 
     public static func local(user: String = NSUserName()) -> SSHNode {
@@ -92,6 +116,63 @@ public struct SSHTopology: Sendable, Equatable {
     public func node(id: String) -> SSHNode? {
         nodes.first(where: { $0.id == id })
     }
+}
+
+public struct DiscoveredGhostHost: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let viaNodeId: String
+    public let viaAlias: String
+    public let viaDisplayName: String
+    public let alias: String
+    public let hostName: String?
+    public let user: String?
+    public let port: Int
+
+    public init(
+        viaNodeId: String,
+        viaAlias: String,
+        viaDisplayName: String,
+        alias: String,
+        hostName: String? = nil,
+        user: String? = nil,
+        port: Int = 22
+    ) {
+        self.id = "ghost::\(viaNodeId)::\(alias)"
+        self.viaNodeId = viaNodeId
+        self.viaAlias = viaAlias
+        self.viaDisplayName = viaDisplayName
+        self.alias = alias
+        self.hostName = hostName
+        self.user = user
+        self.port = port
+    }
+
+    public var targetHost: String {
+        if let h = hostName?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty {
+            return h
+        }
+        return alias
+    }
+
+    public var subtitle: String {
+        var parts: [String] = []
+        if let h = hostName, !h.isEmpty, h != alias {
+            parts.append(h)
+        }
+        if port != 22 {
+            parts.append(":\(port)")
+        }
+        if parts.isEmpty, let u = user, !u.isEmpty {
+            return u
+        }
+        return parts.joined(separator: " ")
+    }
+}
+
+public enum GhostActivationState: Equatable, Sendable {
+    case idle
+    case activating
+    case failed(String)
 }
 
 public enum RelayTTL: Int, CaseIterable, Identifiable, Sendable {
