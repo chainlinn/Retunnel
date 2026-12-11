@@ -431,7 +431,7 @@ public enum ScopedAgentResolver {
         public let isolatedAgentSocketPath: String?
     }
 
-    public static func prepare(linkId: String, provider: SSHNode) -> PreparedAgent? {
+    public static func prepare(linkId: String, provider: SSHNode, overrideUpstreamAgentSocket: String? = nil) -> PreparedAgent? {
         let dir: URL
         do {
             dir = try LocalSocketHelper.bridgeSocketDirectory()
@@ -441,6 +441,23 @@ public enum ScopedAgentResolver {
 
         let short = String(linkId.prefix(10))
         let localProxySock = dir.appendingPathComponent("a-\(short).sock").path
+
+        // If an explicit jump-host agent socket was forwarded onto Mac for an outer jump-credential provider,
+        // wrap it directly in our read-only ScopedSSHAgentProxy (mutations still strictly blocked).
+        if let overrideSock = overrideUpstreamAgentSocket,
+           LocalSocketHelper.isUnixSocketConnectable(overrideSock),
+           let blobs = ScopedSSHAgentProxy.queryUpstreamKeyBlobs(socketPath: overrideSock),
+           !blobs.isEmpty {
+            let proxy = ScopedSSHAgentProxy(
+                localSocketPath: localProxySock,
+                upstreamSocketPath: overrideSock,
+                allowedKeyBlobs: nil,
+                mode: .readOnlySessionAgent
+            )
+            if (try? proxy.start()) != nil {
+                return PreparedAgent(proxy: proxy, isolatedAgentProcess: nil, isolatedAgentSocketPath: nil)
+            }
+        }
 
         let cfg = resolveProviderKeyConfig(provider: provider)
         let candidateBlobs = loadCandidatePublicKeyBlobs(provider: provider, identityFiles: cfg.identityFiles)

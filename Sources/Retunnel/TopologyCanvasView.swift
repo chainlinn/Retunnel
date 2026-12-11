@@ -92,11 +92,11 @@ struct TopologyCanvasView: View {
     @State private var selectedLinkId: String?
     @State private var copiedTag: String?
 
-    private let hubW: CGFloat = 164
+    private let hubW: CGFloat = 166
     private let hubH: CGFloat = 52
-    private let nodeW: CGFloat = 154
+    private let nodeW: CGFloat = 166
     private let nodeH: CGFloat = 48
-    private let ghostW: CGFloat = 148
+    private let ghostW: CGFloat = 162
     private let ghostH: CGFloat = 44
 
     // Anytime calm semantic palette

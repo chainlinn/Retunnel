@@ -586,10 +586,6 @@ public final class RetunnelController: ObservableObject {
             showNotice("本机已可直接正向 ssh \(provider.alias)，无需反向借道")
             return nil
         }
-        if case .activatedJumpCredential(let viaAlias) = consumer.accessMode {
-            showNotice("\(consumer.displayName) 当前使用 \(viaAlias) 跳板凭证，支持作为被连目标或直接打开终端", autoDismissAfter: 5.0)
-            return nil
-        }
         guard !consumer.alias.hasPrefix("-"), (provider.isLocal || !provider.alias.hasPrefix("-")) else {
             showNotice("SSH 别名格式不合法")
             return nil
@@ -987,7 +983,7 @@ public final class RetunnelController: ObservableObject {
                     self.ghostStates.removeValue(forKey: ghost.id)
                     self.probeStates[node.id] = .reachable(rttMs: rtt)
                     self.rebuildEffectiveTopology()
-                    self.showNotice("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持作为被连目标或直接终端登录）", autoDismissAfter: 5.0)
+                    self.showNotice("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持双向免密反向 SSH · \(rtt)ms）", autoDismissAfter: 4.5)
 
                 case .failed(let reason):
                     self.ghostStates[ghost.id] = .failed(reason)
@@ -1017,7 +1013,15 @@ public final class RetunnelController: ObservableObject {
 
     // MARK: - Pure OpenSSH Worker (Nonisolated)
 
-    private nonisolated static func sshTargetArgs(for node: SSHNode) -> [String] {
+    /// POSIX preamble that discovers a live GUI launchd/XDG ssh-agent on remote macOS/Linux jump hosts
+    /// (e.g. macOS Sequoia/Tahoe `/var/run/com.apple.launchd.*/Listeners`) when SSH runs headlessly.
+    private nonisolated static let remoteAgentDiscoveryPreamble =
+        "if [ -z \"${SSH_AUTH_SOCK:-}\" ] || ! ssh-add -l >/dev/null 2>&1; then " +
+        "for _s in /var/run/com.apple.launchd.*/Listeners /private/tmp/com.apple.launchd.*/Listeners \"${XDG_RUNTIME_DIR:-/nonexistent}/ssh-agent.socket\" /tmp/ssh-*/agent.*; do " +
+        "if [ -S \"$_s\" ] && SSH_AUTH_SOCK=\"$_s\" ssh-add -l >/dev/null 2>&1; then export SSH_AUTH_SOCK=\"$_s\"; break; fi; " +
+        "done; fi"
+
+    private nonisolated static func sshTargetArgs(for node: SSHNode, jumpAgentSocket: String? = nil) -> [String] {
         switch node.accessMode {
         case .nativeConfig:
             return ["--", node.alias]
@@ -1032,7 +1036,15 @@ public final class RetunnelController: ObservableObject {
             args += ["--", node.hostName ?? node.alias]
             return args
         case .activatedJumpCredential(let viaAlias):
-            return ["--", viaAlias]
+            var args = ["-J", viaAlias, "-p", "\(node.port)", "-o", "StrictHostKeyChecking=accept-new"]
+            if let ja = jumpAgentSocket, !ja.isEmpty {
+                args += ["-o", "IdentityAgent=\(ja)"]
+            }
+            if let u = node.user?.trimmingCharacters(in: .whitespacesAndNewlines), !u.isEmpty {
+                args += ["-l", u]
+            }
+            args += ["--", node.hostName ?? node.alias]
+            return args
         }
     }
 
@@ -1054,7 +1066,8 @@ public final class RetunnelController: ObservableObject {
             parts += ["--", q(node.hostName ?? node.alias)]
             return parts.joined(separator: " ")
         case .activatedJumpCredential(let viaAlias):
-            return "/usr/bin/ssh -t -- \(q(viaAlias)) ssh -- \(q(node.alias))"
+            let remoteCmd = "/bin/sh -c \(q("\(remoteAgentDiscoveryPreamble); exec ssh -- \(q(node.alias))"))"
+            return "/usr/bin/ssh -t -- \(q(viaAlias)) \(q(remoteCmd))"
         }
     }
 
@@ -1160,9 +1173,10 @@ public final class RetunnelController: ObservableObject {
         let start = ContinuousClock.now
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        let inner = "\(remoteAgentDiscoveryPreamble); exec ssh -o BatchMode=yes -o ConnectTimeout=5 -o NumberOfPasswordPrompts=0 -- \(targetAlias) exit 0"
         proc.arguments = [
             "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=4",
+            "-o", "ConnectTimeout=6",
             "-o", "ControlMaster=no",
             "-o", "ControlPath=none",
             "-o", "ClearAllForwardings=yes",
@@ -1171,7 +1185,7 @@ public final class RetunnelController: ObservableObject {
             "-o", "NumberOfPasswordPrompts=0",
             "--",
             viaAlias,
-            "ssh -o BatchMode=yes -o ConnectTimeout=4 -o NumberOfPasswordPrompts=0 -- \(targetAlias) exit 0"
+            "/bin/sh -c '\(inner.replacingOccurrences(of: "'", with: "'\\''"))'"
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -1192,7 +1206,7 @@ public final class RetunnelController: ObservableObject {
             errPipe.fileHandleForReading.readabilityHandler = nil
             return .unreachable(error.localizedDescription)
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(7))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(9))
         while proc.isRunning && ContinuousClock.now < deadline {
             if group.isCancelled {
                 proc.terminate()
@@ -1214,6 +1228,84 @@ public final class RetunnelController: ObservableObject {
             return .reachable(rttMs: ms)
         }
         return .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "跳板机无法免密连入目标"))
+    }
+
+    /// Discovers a live ssh-agent socket on `viaAlias` and forwards it to a private local Unix socket
+    /// inside `group` so activated jump-credential hosts support full passwordless reverse SSH relays.
+    private nonisolated static func bridgeRemoteJumpAgent(
+        viaAlias: String,
+        linkId: String,
+        tag: String,
+        group: ActiveProcessGroup
+    ) async -> String? {
+        guard RemoteHostDiscovery.isSafeToken(viaAlias), !group.isCancelled else { return nil }
+        let findProc = Process()
+        findProc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        let inner = "\(remoteAgentDiscoveryPreamble); printf '%s' \"${SSH_AUTH_SOCK:-}\""
+        findProc.arguments = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "Tunnel=no",
+            "-o", "ForkAfterAuthentication=no",
+            "--",
+            viaAlias,
+            "/bin/sh -c '\(inner.replacingOccurrences(of: "'", with: "'\\''"))'"
+        ]
+        findProc.standardInput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let outCollector = StderrCollector()
+        findProc.standardOutput = outPipe
+        findProc.standardError = FileHandle.nullDevice
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if d.isEmpty { fh.readabilityHandler = nil; return }
+            outCollector.append(d)
+        }
+        guard (try? group.launchAndRegister(findProc)) == true else {
+            outPipe.fileHandleForReading.readabilityHandler = nil
+            return nil
+        }
+        let findDeadline = ContinuousClock.now.advanced(by: .seconds(6))
+        while findProc.isRunning && ContinuousClock.now < findDeadline {
+            if group.isCancelled { findProc.terminate(); outPipe.fileHandleForReading.readabilityHandler = nil; return nil }
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        if findProc.isRunning { findProc.terminate(); outPipe.fileHandleForReading.readabilityHandler = nil; return nil }
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        outPipe.fileHandleForReading.readabilityHandler = nil
+        let remoteSock = outCollector.snapshot().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !remoteSock.isEmpty, remoteSock.hasPrefix("/"), !group.isCancelled else { return nil }
+
+        guard let dir = try? LocalSocketHelper.bridgeSocketDirectory() else { return nil }
+        let short = String(linkId.replacingOccurrences(of: "-", with: "").prefix(8))
+        let localSock = dir.appendingPathComponent("ja-\(tag)-\(short).sock").path
+        unlink(localSock)
+        group.addLocalSocket(localSock)
+
+        let fwd = Process()
+        fwd.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        fwd.arguments = baseSSHArgs() + [
+            "-L", "\(localSock):\(remoteSock)",
+            "--",
+            viaAlias
+        ]
+        fwd.standardInput = FileHandle.nullDevice
+        fwd.standardOutput = FileHandle.nullDevice
+        fwd.standardError = FileHandle.nullDevice
+        guard (try? group.launchAndRegister(fwd)) == true else { return nil }
+
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while ContinuousClock.now < readyDeadline {
+            if group.isCancelled || !fwd.isRunning { return nil }
+            if LocalSocketHelper.isUnixSocketConnectable(localSock) {
+                return localSock
+            }
+            try? await Task.sleep(nanoseconds: 75_000_000)
+        }
+        return nil
     }
 
     private nonisolated static func probeSingleNode(node: SSHNode, group: ActiveProcessGroup) async -> NodeProbeState {
@@ -1424,11 +1516,31 @@ public final class RetunnelController: ObservableObject {
         // Guard cancellation between legs before launching Leg 2
         if group.isCancelled { return }
 
+        // If provider or consumer uses a jump host's credentials (keys live in jump host's ssh-agent),
+        // bridge the jump host's live agent socket onto Mac for the lifetime of this relay.
+        var providerJumpAgentSock: String? = nil
+        if case .activatedJumpCredential(let viaAlias) = provider.accessMode {
+            providerJumpAgentSock = await bridgeRemoteJumpAgent(viaAlias: viaAlias, linkId: linkId, tag: "p", group: group)
+        }
+        var consumerJumpAgentSock: String? = nil
+        if case .activatedJumpCredential(let viaAlias) = consumer.accessMode {
+            if case .activatedJumpCredential(let pVia) = provider.accessMode, pVia == viaAlias, let shared = providerJumpAgentSock {
+                consumerJumpAgentSock = shared
+            } else {
+                consumerJumpAgentSock = await bridgeRemoteJumpAgent(viaAlias: viaAlias, linkId: linkId, tag: "c", group: group)
+            }
+        }
+        if group.isCancelled { return }
+
         // Prepare scoped read-only SSH Agent filter on Mac so consumer can authenticate passwordlessly
         // without private keys ever leaving this Mac.
         let shortId = String(linkId.replacingOccurrences(of: "-", with: "").prefix(8))
         let remoteAgentCandidate = "/tmp/rt-a-\(shortId).sock"
-        var preparedAgent = ScopedAgentResolver.prepare(linkId: linkId, provider: provider)
+        var preparedAgent = ScopedAgentResolver.prepare(
+            linkId: linkId,
+            provider: provider,
+            overrideUpstreamAgentSocket: providerJumpAgentSock
+        )
         if let prep = preparedAgent {
             let registered = group.setAgentProxy(
                 prep.proxy,
@@ -1437,6 +1549,8 @@ public final class RetunnelController: ObservableObject {
             )
             if !registered { return }
         }
+
+        let resolvedConsumerJumpAgentSock = consumerJumpAgentSock
 
         // Helper to launch Leg 2 (optionally with reverse Unix socket for scoped agent relay)
         func startLeg2(withAgentProxy proxy: ScopedSSHAgentProxy?) async -> (proc: Process?, port: Int?, stderr: String, streamLocalRejected: Bool) {
@@ -1451,7 +1565,7 @@ public final class RetunnelController: ObservableObject {
             }
             args += [
                 "-R", "127.0.0.1:0:\(forwardTargetSpec)"
-            ] + sshTargetArgs(for: consumer)
+            ] + sshTargetArgs(for: consumer, jumpAgentSocket: resolvedConsumerJumpAgentSock)
             leg2.arguments = args
             leg2.standardInput = FileHandle.nullDevice
             leg2.standardOutput = FileHandle.nullDevice
