@@ -345,6 +345,7 @@ public final class RetunnelController: ObservableObject {
     private var stoppingGroups: [UUID: ActiveProcessGroup] = [:]
     private var activeProbeGroup: ActiveProcessGroup?
     private var probeGeneration: Int = 0
+    private var noticeGeneration: Int = 0
     private var ticker: Timer?
     private var wakeObserver: NSObjectProtocol?
     private let configURL: URL
@@ -372,6 +373,67 @@ public final class RetunnelController: ObservableObject {
 
     public var activeLinks: [RelayLink] {
         links.filter { $0.state.isLive }
+    }
+
+    public func showNotice(_ message: String, autoDismissAfter seconds: Double = 4.0) {
+        noticeGeneration &+= 1
+        let gen = noticeGeneration
+        lastNotice = message
+        guard seconds > 0 else { return }
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, self.noticeGeneration == gen else { return }
+            self.lastNotice = nil
+        }
+    }
+
+    public func clearNotice() {
+        noticeGeneration &+= 1
+        lastNotice = nil
+    }
+
+    /// Opens macOS Terminal connected straight into `consumer` with the ready-to-paste reverse SSH command displayed
+    /// and copied to the clipboard. Uses a self-deleting 0700 `.command` helper so zero Automation permissions are required.
+    public func openConsumerTerminal(for link: RelayLink) {
+        guard let consumer = topology.node(id: link.consumerId), !consumer.isLocal, !consumer.alias.hasPrefix("-") else {
+            return
+        }
+        guard let cmd = link.sshCommand else { return }
+
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(cmd, forType: .string)
+
+        func shQuote(_ s: String) -> String {
+            "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+        }
+
+        do {
+            let dir = try LocalSocketHelper.bridgeSocketDirectory()
+            let short = String(UUID().uuidString.prefix(8)).lowercased()
+            let scriptURL = dir.appendingPathComponent("open-\(short).command")
+            let script = """
+            #!/usr/bin/env bash
+            rm -f "$0"
+            clear
+            printf '\\033[1;32m✓ Retunnel 已连通\\033[0m  %s → %s\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
+            printf '命令已复制到剪贴板，登录 %s 后直接 \\033[1m⌘V 粘贴回车\\033[0m 即可连入 %s：\\n\\n' \(shQuote(link.consumerName)) \(shQuote(link.providerName))
+            printf '  \\033[1;36m%s\\033[0m\\n\\n' \(shQuote(cmd))
+            exec /usr/bin/ssh -- \(shQuote(consumer.alias))
+            """
+            try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+            if let termURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Terminal") {
+                let cfg = NSWorkspace.OpenConfiguration()
+                cfg.activates = true
+                NSWorkspace.shared.open([scriptURL], withApplicationAt: termURL, configuration: cfg)
+            } else {
+                NSWorkspace.shared.open(scriptURL)
+            }
+            showNotice("已在终端打开 \(link.consumerName)，进入后 ⌘V 粘贴回车即可连入 \(link.providerName)", autoDismissAfter: 4.5)
+        } catch {
+            showNotice("无法打开终端：\(error.localizedDescription)", autoDismissAfter: 4.0)
+        }
     }
 
     public func reloadConfig() {
@@ -432,7 +494,7 @@ public final class RetunnelController: ObservableObject {
         }
         for (id, cName, pName) in expiredIds {
             disconnect(linkId: id)
-            lastNotice = "\(cName) ⇢ \(pName) 已到期自动断开"
+            showNotice("\(cName) ⇢ \(pName) 已到期自动断开", autoDismissAfter: 4.5)
         }
         if !activeLinks.isEmpty {
             displayTick &+= 1
@@ -441,27 +503,29 @@ public final class RetunnelController: ObservableObject {
     }
 
     /// Create a zero-intrusion reverse SSH relay so `consumer` can SSH directly into `provider`.
-    public func createRelay(consumerId: String, providerId: String, ttl: RelayTTL) {
+    /// Returns the created (or existing live) link ID so the UI can keep the guided card focused.
+    @discardableResult
+    public func createRelay(consumerId: String, providerId: String, ttl: RelayTTL) -> String? {
         guard consumerId != providerId else {
-            lastNotice = "不能把节点连向自己"
-            return
+            showNotice("不能把节点连向自己")
+            return nil
         }
         guard let consumer = topology.node(id: consumerId),
               let provider = topology.node(id: providerId) else {
-            lastNotice = "节点不存在，请刷新 ~/.ssh/config"
-            return
+            showNotice("节点不存在，请刷新 ~/.ssh/config")
+            return nil
         }
         guard !consumer.isLocal else {
-            lastNotice = "本机已可直接正向 ssh \(provider.alias)，无需反向借道"
-            return
+            showNotice("本机已可直接正向 ssh \(provider.alias)，无需反向借道")
+            return nil
         }
         guard !consumer.alias.hasPrefix("-"), (provider.isLocal || !provider.alias.hasPrefix("-")) else {
-            lastNotice = "SSH 别名格式不合法"
-            return
+            showNotice("SSH 别名格式不合法")
+            return nil
         }
-        if links.contains(where: { $0.consumerId == consumerId && $0.providerId == providerId && $0.state.isLive }) {
-            lastNotice = "\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道"
-            return
+        if let existing = links.first(where: { $0.consumerId == consumerId && $0.providerId == providerId && $0.state.isLive }) {
+            showNotice("\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道")
+            return existing.id
         }
 
         // Clean prior failed entry for the same pair
@@ -499,6 +563,7 @@ public final class RetunnelController: ObservableObject {
                 group: group
             )
         }
+        return linkId
     }
 
     public func extend(linkId: String, by seconds: TimeInterval = 1800) {
@@ -506,7 +571,7 @@ public final class RetunnelController: ObservableObject {
         let baseMono = max(ContinuousClock.now, links[idx].deadline)
         links[idx].deadline = baseMono.advanced(by: .seconds(seconds))
         links[idx].expiresAt = max(Date(), links[idx].expiresAt).addingTimeInterval(seconds)
-        lastNotice = "已为 \(links[idx].consumerName) ⇢ \(links[idx].providerName) 续期 30 分钟"
+        showNotice("已为 \(links[idx].consumerName) ⇢ \(links[idx].providerName) 续期 30 分钟", autoDismissAfter: 3.5)
         refreshMenuBarSummaryOnlyIfChanged()
     }
 
@@ -525,11 +590,13 @@ public final class RetunnelController: ObservableObject {
             }
         }
         links.removeAll { $0.id == linkId }
+        clearNotice()
         syncTimerState()
     }
 
     public func dismissFailed(linkId: String) {
         links.removeAll { $0.id == linkId && !$0.state.isLive }
+        clearNotice()
         syncTimerState()
     }
 
@@ -538,6 +605,7 @@ public final class RetunnelController: ObservableObject {
         let groupsToStop = Array(activeGroups.values) + Array(stoppingGroups.values)
         activeGroups.removeAll()
         links.removeAll()
+        clearNotice()
         syncTimerState()
         for g in groupsToStop {
             stoppingGroups[g.token] = g
@@ -1026,8 +1094,8 @@ public final class RetunnelController: ObservableObject {
             controller.links[idx].agentMode = resolvedAgentMode
             controller.links[idx].state = .active
             controller.syncTimerState()
-            if let cmd = controller.links[idx].sshCommand {
-                controller.lastNotice = "已连通并复制：\(cmd)"
+            if controller.links[idx].sshCommand != nil {
+                controller.showNotice("已连通 · 命令已复制，请去 \(consumer.displayName) 终端粘贴回车", autoDismissAfter: 5.0)
             }
         }
     }

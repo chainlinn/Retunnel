@@ -979,9 +979,10 @@ struct TopologyCanvasView: View {
             .controlSize(.regular)
 
             Button {
-                withAnimation(.snappy(duration: 0.2)) {
-                    controller.createRelay(consumerId: consumer.id, providerId: provider.id, ttl: draft.ttl)
+                withAnimation(.spring(response: 0.30, dampingFraction: 0.84)) {
+                    let createdId = controller.createRelay(consumerId: consumer.id, providerId: provider.id, ttl: draft.ttl)
                     pendingDraft = nil
+                    selectedLinkId = createdId
                 }
             } label: {
                 Text("建立反向 SSH")
@@ -1008,16 +1009,20 @@ struct TopologyCanvasView: View {
     }
 
     private func inspectorCard(link: RelayLink, nowMono: ContinuousClock.Instant) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                HStack(spacing: 6) {
+                Circle()
+                    .fill(link.state == .active ? (link.isLowTTL(at: nowMono) ? Color.orange : emerald) : (link.state.isLive ? cyanAccent : Color.red))
+                    .frame(width: 7.5, height: 7.5)
+
+                HStack(spacing: 5) {
                     Text(link.consumerName)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                     Image(systemName: "arrow.right")
                         .font(.system(size: 10.5, weight: .bold))
                         .foregroundStyle(link.state == .active ? emerald : .secondary)
                     Text(link.providerName)
-                        .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
                 }
 
                 if let mode = link.agentMode, link.state == .active {
@@ -1034,6 +1039,13 @@ struct TopologyCanvasView: View {
                 }
 
                 if link.state == .active {
+                    Text("已自动复制")
+                        .font(.system(size: 10, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(cyanAccent.opacity(0.14), in: Capsule())
+                        .foregroundStyle(cyanAccent)
+
                     Text("剩余 \(link.formattedRemaining(at: nowMono))")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .monospacedDigit()
@@ -1042,21 +1054,15 @@ struct TopologyCanvasView: View {
 
                 Spacer()
 
-                if let sshCmd = link.sshCommand, let scpCmd = link.scpCommand {
+                if link.state == .active {
                     Button {
-                        copy(sshCmd, tag: "ssh-\(link.id)")
+                        controller.openConsumerTerminal(for: link)
                     } label: {
-                        Label(copiedTag == "ssh-\(link.id)" ? "已复制" : "复制 SSH", systemImage: copiedTag == "ssh-\(link.id)" ? "checkmark" : "doc.on.doc")
+                        Label("在终端打开 \(link.consumerName)", systemImage: "terminal")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(emerald)
-                    .controlSize(.small)
-
-                    Button(copiedTag == "scp-\(link.id)" ? "已复制 ✓" : "SCP") {
-                        copy(scpCmd, tag: "scp-\(link.id)")
-                    }
-                    .buttonStyle(.bordered)
                     .controlSize(.small)
 
                     Button("+30m") {
@@ -1071,8 +1077,7 @@ struct TopologyCanvasView: View {
                         let cid = link.consumerId
                         let pid = link.providerId
                         let ttl = link.requestedTTL
-                        selectedLinkId = nil
-                        controller.createRelay(consumerId: cid, providerId: pid, ttl: ttl)
+                        selectedLinkId = controller.createRelay(consumerId: cid, providerId: pid, ttl: ttl)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -1094,44 +1099,98 @@ struct TopologyCanvasView: View {
                     .tint(.red)
                     .controlSize(.small)
                 }
+
+                Button {
+                    withAnimation(.snappy(duration: 0.18)) {
+                        selectedLinkId = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                        .background(Color.primary.opacity(0.06), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .help("收起面板（通道继续保持连接）")
             }
 
             if case .failed(let reason) = link.state {
                 Text(reason)
                     .font(.system(size: 11.5))
                     .foregroundStyle(.red)
-            } else if let cmd = link.sshCommand {
+            } else if let cmd = link.sshCommand, let scpCmd = link.scpCommand {
+                // Crystal-clear plain-Chinese next step so user never wonders WHERE to run the command!
+                HStack(spacing: 6) {
+                    Text("下一步：")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(emerald)
+                    Text("去")
+                        .foregroundStyle(.secondary)
+                    Text(link.consumerName)
+                        .fontWeight(.semibold)
+                    Text("的终端里粘贴回车，即可\(link.agentMode?.isActive == true ? "免密" : "")连入")
+                        .foregroundStyle(.secondary)
+                    Text(link.providerName)
+                        .fontWeight(.semibold)
+                    Text("（也可以直接交给 \(link.consumerName) 里的 Agent 使用）")
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                }
+                .font(.system(size: 11.5))
+
                 HStack(spacing: 8) {
                     Text(cmd)
                         .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(.primary.opacity(0.88))
+                        .foregroundStyle(.primary.opacity(0.90))
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
-                    Spacer(minLength: 4)
-                    Text("免确认 · 不污染 known_hosts")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
+
+                    Spacer(minLength: 6)
+
+                    Button {
+                        copy(cmd, tag: "ssh-\(link.id)")
+                    } label: {
+                        Label(copiedTag == "ssh-\(link.id)" ? "已复制" : "复制 SSH", systemImage: copiedTag == "ssh-\(link.id)" ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button(copiedTag == "scp-\(link.id)" ? "已复制 ✓" : "复制 SCP") {
+                        copy(scpCmd, tag: "scp-\(link.id)")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6.5)
-                .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             } else if case .connecting(let stage) = link.state {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     ProgressView().controlSize(.mini)
                     Text(stage)
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("连通后将自动复制免密命令")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(maxWidth: 820)
+        .padding(.vertical, 13)
+        .frame(maxWidth: 850)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10), lineWidth: 1)
+                .strokeBorder(
+                    (link.state == .active ? emerald.opacity(0.32) : Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.10)),
+                    lineWidth: 1
+                )
         )
         .shadow(color: Color.black.opacity(colorScheme == .dark ? 0.38 : 0.14), radius: 20, y: 8)
     }

@@ -91,6 +91,18 @@ public final class UpdateManager: ObservableObject {
     public let currentVersionString: String
 
     private var periodicTimer: Timer?
+    private var dismissGeneration: Int = 0
+
+    private func setTransientState(_ newState: UpdateState, autoClearAfter seconds: Double) {
+        dismissGeneration &+= 1
+        let gen = dismissGeneration
+        state = newState
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
+            guard let self, self.dismissGeneration == gen else { return }
+            self.state = .idle
+        }
+    }
 
     public init(repoSlug: String? = nil, currentVersion: String? = nil) {
         let info = Bundle.main.infoDictionary
@@ -146,29 +158,29 @@ public final class UpdateManager: ObservableObject {
                 return
             }
             if http.statusCode == 404 {
-                if userInitiated { state = .upToDate(current: currentVersionString) }
+                if userInitiated { setTransientState(.upToDate(current: currentVersionString), autoClearAfter: 3.5) }
                 return
             }
             guard (200...299).contains(http.statusCode) else {
-                if userInitiated { state = .error("GitHub API 返回 HTTP \(http.statusCode)") }
+                if userInitiated { setTransientState(.error("GitHub API 返回 HTTP \(http.statusCode)"), autoClearAfter: 5.5) }
                 return
             }
 
             let dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: data)
             guard dto.draft != true, dto.prerelease != true else {
-                if userInitiated { state = .upToDate(current: currentVersionString) }
+                if userInitiated { setTransientState(.upToDate(current: currentVersionString), autoClearAfter: 3.5) }
                 return
             }
 
             guard let latestVer = SemVer(dto.tag_name),
                   let curVer = SemVer(currentVersionString) else {
-                if userInitiated { state = .error("版本号格式无法解析：\(dto.tag_name)") }
+                if userInitiated { setTransientState(.error("版本号格式无法解析：\(dto.tag_name)"), autoClearAfter: 5.5) }
                 return
             }
 
             if latestVer <= curVer {
                 if userInitiated {
-                    state = .upToDate(current: currentVersionString)
+                    setTransientState(.upToDate(current: currentVersionString), autoClearAfter: 3.5)
                 }
                 return
             }
@@ -196,7 +208,7 @@ public final class UpdateManager: ObservableObject {
             state = .available(info)
         } catch {
             if userInitiated {
-                state = .error("检查更新失败：\(error.localizedDescription)")
+                setTransientState(.error("检查更新失败：\(error.localizedDescription)"), autoClearAfter: 5.5)
             }
         }
     }

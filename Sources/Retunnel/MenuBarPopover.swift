@@ -316,37 +316,55 @@ struct MenuBarPopoverView: View {
                     .font(.system(size: 10.5))
                 }
             } else if let cmd = link.sshCommand {
-                HStack(spacing: 6) {
-                    Text(cmd)
-                        .font(.system(size: 10, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("在 \(link.consumerName) 终端粘贴回车，即可\(link.agentMode?.isActive == true ? "免密" : "")连入 \(link.providerName)")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
                         .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button {
-                        copyText(cmd, id: link.id)
-                    } label: {
-                        Text(copiedLinkId == link.id ? "已复制" : "复制")
-                            .font(.system(size: 10.5, weight: .medium))
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
 
-                    Button("+30m") {
-                        controller.extend(linkId: link.id, by: 1800)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
+                    HStack(spacing: 6) {
+                        Text(cmd)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
 
-                    Button {
-                        controller.disconnect(linkId: link.id)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9.5, weight: .semibold))
+                        Button {
+                            controller.openConsumerTerminal(for: link)
+                        } label: {
+                            Image(systemName: "terminal")
+                                .font(.system(size: 10, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help("在终端打开 \(link.consumerName)")
+
+                        Button {
+                            copyText(cmd, id: link.id)
+                        } label: {
+                            Text(copiedLinkId == link.id ? "已复制" : "复制")
+                                .font(.system(size: 10.5, weight: .medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button("+30m") {
+                            controller.extend(linkId: link.id, by: 1800)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Button {
+                            controller.disconnect(linkId: link.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 9.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("立即断开")
                     }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .help("立即断开")
                 }
             } else if link.state.isLive {
                 HStack {
