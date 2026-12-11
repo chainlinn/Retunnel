@@ -216,6 +216,13 @@ public enum NodeProbeState: Equatable, Sendable {
     case unreachable(String)
 }
 
+public enum RelayVerificationState: Equatable, Sendable {
+    case idle
+    case verifying
+    case verified(rttMs: Int)
+    case failed(String)
+}
+
 public struct RelayLink: Identifiable, Equatable, Sendable {
     public let id: String
     /// Machine where the temporary reverse loopback port is opened (wants to SSH back).
@@ -227,10 +234,12 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
     public let providerUser: String
     public let providerPort: Int
     public let requestedTTL: RelayTTL
+    public var routePath: [String]
     public var remotePort: Int?
     public var localBridgeSocket: String?
     public var remoteAgentSocket: String?
     public var agentMode: AgentRelayMode?
+    public var verificationState: RelayVerificationState
     public let createdAt: Date
     public var expiresAt: Date
     public var deadline: ContinuousClock.Instant
@@ -245,10 +254,12 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         providerUser: String,
         providerPort: Int = 22,
         requestedTTL: RelayTTL = .min30,
+        routePath: [String] = [],
         remotePort: Int? = nil,
         localBridgeSocket: String? = nil,
         remoteAgentSocket: String? = nil,
         agentMode: AgentRelayMode? = nil,
+        verificationState: RelayVerificationState = .idle,
         createdAt: Date = Date(),
         expiresAt: Date,
         deadline: ContinuousClock.Instant? = nil,
@@ -262,10 +273,12 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
         self.providerUser = providerUser
         self.providerPort = providerPort
         self.requestedTTL = requestedTTL
+        self.routePath = routePath
         self.remotePort = remotePort
         self.localBridgeSocket = localBridgeSocket
         self.remoteAgentSocket = remoteAgentSocket
         self.agentMode = agentMode
+        self.verificationState = verificationState
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         let dur = max(0, expiresAt.timeIntervalSince(createdAt))
@@ -304,6 +317,15 @@ public struct RelayLink: Identifiable, Equatable, Sendable {
             return "\(base) \(providerUser)@127.0.0.1:/path/to/file ."
         }
         return "\(base) -o User=\(Self.shellQuote(providerUser)) 127.0.0.1:/path/to/file ."
+    }
+
+    public var rsyncCommand: String? {
+        guard state == .active, let port = remotePort, port > 0 else { return nil }
+        let sshTransport = "ssh -o NoHostAuthenticationForLocalhost=yes -p \(port)"
+        if Self.isSafeSSHUser(providerUser) {
+            return "\(agentEnvPrefix)rsync -avz -e \"\(sshTransport)\" ./ \(providerUser)@127.0.0.1:/path/to/dest/"
+        }
+        return "\(agentEnvPrefix)rsync -avz -e \"\(sshTransport) -l \(Self.shellQuote(providerUser))\" ./ 127.0.0.1:/path/to/dest/"
     }
 
     public func remainingSeconds(at now: ContinuousClock.Instant = .now) -> Int {

@@ -1,39 +1,136 @@
 import Foundation
 
+public struct DiscoveryOutcome: Sendable, Equatable {
+    public let hosts: [DiscoveredGhostHost]
+    public let filteredSelfCount: Int
+    public let filteredDuplicateCount: Int
+    public let filteredMultiHopCount: Int
+
+    public var totalFilteredCount: Int {
+        filteredSelfCount + filteredDuplicateCount + filteredMultiHopCount
+    }
+
+    public init(
+        hosts: [DiscoveredGhostHost],
+        filteredSelfCount: Int = 0,
+        filteredDuplicateCount: Int = 0,
+        filteredMultiHopCount: Int = 0
+    ) {
+        self.hosts = hosts
+        self.filteredSelfCount = filteredSelfCount
+        self.filteredDuplicateCount = filteredDuplicateCount
+        self.filteredMultiHopCount = filteredMultiHopCount
+    }
+}
+
 public enum RemoteHostDiscovery {
     private static let loopbackNames: Set<String> = [
         "localhost", "127.0.0.1", "::1", "0.0.0.0"
     ]
 
-    /// Extracts candidate outer hosts from a remote node's `~/.ssh/config`, filtering out
-    /// wildcards, loopbacks, unsafe aliases, and hosts already present on this Mac.
-    public static func parseDiscoveredHosts(
+    /// Extracts ONLY real 1st-hop direct SSH neighbors from a remote node's `~/.ssh/config`,
+    /// rejecting:
+    /// 1. Multi-hop entries (`ProxyJump` / `ProxyCommand`) so 2-hop cascades never masquerade as direct links
+    /// 2. Self-loops pointing back to `This Mac` (via loopback, local interface IPs, hostnames, or host-key fingerprints)
+    /// 3. Physical duplicates already in `existingNodes` (by alias, canonical `host:port`, or SSH host-key fingerprint)
+    public static func discover(
         configText: String,
         viaNode: SSHNode,
-        existingNodes: [SSHNode]
-    ) -> [DiscoveredGhostHost] {
+        existingNodes: [SSHNode],
+        identities: [String: HostIdentity] = [:],
+        localIdentity: LocalMachineIdentity? = nil,
+        remoteKnownHosts: [String: Set<String>] = [:]
+    ) -> DiscoveryOutcome {
         let parsed = SSHConfigParser.parse(configText: configText)
         let existingAliases = Set(existingNodes.map { $0.alias.lowercased() })
         let existingIds = Set(existingNodes.map { $0.id.lowercased() })
 
+        // Build physical identities for every existing non-local node
+        var existingPhysicalIdentities: [HostIdentity] = []
+        for n in existingNodes where !n.isLocal {
+            let base = HostIdentity(
+                canonicalHost: n.hostName ?? n.alias,
+                port: n.port
+            )
+            if let enriched = identities[n.id] {
+                existingPhysicalIdentities.append(base.merged(with: enriched))
+            } else {
+                existingPhysicalIdentities.append(base)
+            }
+        }
+
         var results: [DiscoveredGhostHost] = []
-        var seen = Set<String>()
+        var seenAliases = Set<String>()
+        var seenEndpoints = Set<String>()
+        var filteredSelf = 0
+        var filteredDuplicate = 0
+        var filteredMultiHop = 0
 
         for node in parsed.nodes where !node.isLocal {
             let alias = node.alias.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isSafeToken(alias) else { continue }
             let lowerAlias = alias.lowercased()
-            if existingAliases.contains(lowerAlias) || existingIds.contains(lowerAlias) {
+
+            // Rule 1: Real 1st-hop direct SSH neighbors only (reject ProxyJump / ProxyCommand entries)
+            if !node.proxyJumpChain.isEmpty {
+                filteredMultiHop += 1
                 continue
             }
+
+            // Skip references to the jump host itself
             if lowerAlias == viaNode.alias.lowercased() {
+                filteredDuplicate += 1
                 continue
             }
-            let target = (node.hostName ?? alias).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if loopbackNames.contains(target) || loopbackNames.contains(lowerAlias) {
+
+            let rawTarget = (node.hostName ?? alias).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lowerTarget = rawTarget.lowercased()
+            if loopbackNames.contains(lowerTarget) || loopbackNames.contains(lowerAlias) {
+                filteredSelf += 1
                 continue
             }
-            guard seen.insert(lowerAlias).inserted else { continue }
+
+            // Collect any known host-key fingerprints for this candidate from the jump host's known_hosts
+            var candidateFps = Set<String>()
+            if let normHost = HostIdentity.normalizeHost(node.hostName ?? alias),
+               let fps = remoteKnownHosts["\(normHost):\(node.port)"] {
+                candidateFps.formUnion(fps)
+            }
+            if let fps = remoteKnownHosts["\(lowerAlias):\(node.port)"] {
+                candidateFps.formUnion(fps)
+            }
+
+            // Rule 2: Reject self-loops pointing back to This Mac (even under another alias like `home`)
+            if let localIdentity,
+               localIdentity.matches(alias: alias, hostName: node.hostName, fingerprints: candidateFps) {
+                filteredSelf += 1
+                continue
+            }
+
+            // Rule 3: Deduplicate against existing nodes by alias OR physical identity (endpoint / fingerprint)
+            if existingAliases.contains(lowerAlias) || existingIds.contains(lowerAlias) {
+                filteredDuplicate += 1
+                continue
+            }
+
+            let candidateIdentity = HostIdentity(
+                canonicalHost: node.hostName ?? alias,
+                port: node.port,
+                hostKeyFingerprints: candidateFps
+            )
+            if existingPhysicalIdentities.contains(where: { $0.matchesPhysically(candidateIdentity) }) {
+                filteredDuplicate += 1
+                continue
+            }
+
+            guard seenAliases.insert(lowerAlias).inserted else {
+                filteredDuplicate += 1
+                continue
+            }
+            if let ep = candidateIdentity.endpointKey, !seenEndpoints.insert(ep).inserted {
+                filteredDuplicate += 1
+                continue
+            }
 
             results.append(
                 DiscoveredGhostHost(
@@ -47,7 +144,32 @@ public enum RemoteHostDiscovery {
                 )
             )
         }
-        return results
+
+        return DiscoveryOutcome(
+            hosts: results,
+            filteredSelfCount: filteredSelf,
+            filteredDuplicateCount: filteredDuplicate,
+            filteredMultiHopCount: filteredMultiHop
+        )
+    }
+
+    /// Convenience wrapper preserving the simple array API.
+    public static func parseDiscoveredHosts(
+        configText: String,
+        viaNode: SSHNode,
+        existingNodes: [SSHNode],
+        identities: [String: HostIdentity] = [:],
+        localIdentity: LocalMachineIdentity? = nil,
+        remoteKnownHosts: [String: Set<String>] = [:]
+    ) -> [DiscoveredGhostHost] {
+        discover(
+            configText: configText,
+            viaNode: viaNode,
+            existingNodes: existingNodes,
+            identities: identities,
+            localIdentity: localIdentity,
+            remoteKnownHosts: remoteKnownHosts
+        ).hosts
     }
 
     public static func isSafeToken(_ token: String) -> Bool {

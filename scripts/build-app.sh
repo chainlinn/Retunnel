@@ -4,7 +4,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_DIR"
 
-VERSION="${RETUNNEL_VERSION:-0.1.7}"
+VERSION="${RETUNNEL_VERSION:-0.2.0}"
 VERSION="${VERSION#v}"
 GITHUB_REPO="${RETUNNEL_GITHUB_REPO:-chainlinn/Retunnel}"
 

@@ -314,7 +314,86 @@ try RetunnelSSHConfigSync.removeManagedHost(alias: "gpu-inner", managedURL: mana
 let managedRemoved = try String(contentsOf: managedCfgURL, encoding: .utf8)
 expect(!managedRemoved.contains("Host gpu-inner"), "managed host cleanly removed on deactivate")
 
-print("ALL 8 RETUNNEL CORE TESTS PASSED!")
+// 9. Pure-SSH HostIdentity (SSHD fingerprint Core ID), known_hosts parsing, & probe output parsing
+let samplePubKeyA = "ssh-ed25519 \(Data("mock-openssh-ed25519-key-alpha-01".utf8).base64EncodedString()) santu@alpha"
+let samplePubKeyB = "ssh-ed25519 \(Data("mock-openssh-ed25519-key-beta-002".utf8).base64EncodedString()) santu@beta"
+let fpA = SSHHostKeyHelper.fingerprintSHA256(fromOpenSSHPublicKeyLine: samplePubKeyA)
+let fpB = SSHHostKeyHelper.fingerprintSHA256(fromOpenSSHPublicKeyLine: samplePubKeyB)
+expect(fpA != nil && fpA!.hasPrefix("SHA256:") && fpA != fpB, "deterministic distinct SHA256 fingerprints")
+
+let knownHostsText = """
+# comment
+100.123.104.8 \(samplePubKeyA)
+[10.0.8.9]:2222 \(samplePubKeyB)
+|1|hashed|entry \(samplePubKeyB)
+"""
+let parsedKH = SSHHostKeyHelper.parseKnownHosts(knownHostsText)
+expect(parsedKH["100.123.104.8:22"]?.contains(fpA!) == true, "known_hosts default port 22 lookup")
+expect(parsedKH["10.0.8.9:2222"]?.contains(fpB!) == true, "known_hosts custom [host]:port lookup")
+
+let probeOut = "RTID:mac-mini\nRTPUB:\(samplePubKeyA)\n"
+let probeParsed = SSHHostKeyHelper.parseProbeIdentityOutput(probeOut)
+expect(probeParsed.hostname == "mac-mini" && probeParsed.fingerprints == Set([fpA!]), "probe identity output parsing")
+
+let id1 = HostIdentity(canonicalHost: "100.115.131.126", port: 22, hostKeyFingerprints: [fpB!])
+let id2 = HostIdentity(canonicalHost: "pve.internal.lan", port: 22, hostKeyFingerprints: [fpB!])
+expect(id1.matchesPhysically(id2), "same SSHD host key matches across different hostnames/aliases")
+
+// 10. Real 1st-hop direct discovery: filters ProxyJump cascades, This Mac self-loops, and physical duplicates!
+let fakeLocalId = LocalMachineIdentity(
+    hostKeyFingerprints: [fpA!],
+    localAddresses: ["100.123.104.8", "192.168.1.50"],
+    localHostnames: ["santudemac-mini.local", "santudemac-mini"]
+)
+let existingPve = SSHNode(id: "pve", alias: "pve", displayName: "pve", hostName: "100.115.131.126", port: 22)
+let noisyRemoteCfg = """
+Host home
+    HostName 100.123.104.8
+    User santu
+
+Host home-pve-alias
+    HostName 100.115.131.126
+    User root
+
+Host relayed-bohrium
+    HostName 39.98.88.5
+    ProxyJump home
+
+Host fnos
+    HostName 10.0.0.99
+    User admin
+"""
+let outcome = RemoteHostDiscovery.discover(
+    configText: noisyRemoteCfg,
+    viaNode: viaCompany,
+    existingNodes: [SSHNode.local(), viaCompany, existingPve],
+    identities: ["pve": id1],
+    localIdentity: fakeLocalId,
+    remoteKnownHosts: parsedKH
+)
+expect(outcome.hosts.map(\.alias) == ["fnos"], "ONLY real 1st-hop direct neighbor fnos survives: \(outcome.hosts.map(\.alias))")
+expect(outcome.filteredSelfCount == 1, "home self-loop filtered (\(outcome.filteredSelfCount))")
+expect(outcome.filteredDuplicateCount == 1, "home-pve-alias physical duplicate filtered (\(outcome.filteredDuplicateCount))")
+expect(outcome.filteredMultiHopCount == 1, "relayed-bohrium ProxyJump entry filtered (\(outcome.filteredMultiHopCount))")
+
+// 11. TopologyGraph route planning, Star-of-Stars non-overlap layout, and upstream+downstream hover illumination
+let plan = TopologyGraph.planRelayRoute(topology: topo, consumerId: "cloud-dev", providerId: "local")
+expect(plan?.fullPathLabels == ["cloud-dev", "company", "This Mac", "local"] && plan?.hopCount == 3 && plan?.isLongPath == true, "3-hop route plan: \(String(describing: plan))")
+
+let layout = TopologyGraph.buildStarOfStarsLayout(
+    topology: topo,
+    ghosts: outcome.hosts,
+    in: CGSize(width: 980, height: 640)
+)
+expect(layout.nodes.count == topo.nodes.count + outcome.hosts.count, "layout contains all solid + ghost nodes")
+let litForCloudDev = TopologyGraph.illuminatedEdgeIds(in: layout, focalId: "cloud-dev")
+expect(litForCloudDev.contains("\(SSHNode.localNodeID)->company") && litForCloudDev.contains("company->cloud-dev"), "hovering Ring-2 node illuminates full upstream chain to This Mac: \(litForCloudDev)")
+expect(litForCloudDev.contains("cloud-dev->gpu-inner"), "hovering Ring-2 node also illuminates its downstream child")
+
+// 12. RelayLink rsyncCommand generation
+expect(activeLink.rsyncCommand?.contains("rsync -avz") == true && activeLink.rsyncCommand?.contains("-p 51234") == true, "rsyncCommand generated for active link")
+
+print("ALL 12 RETUNNEL CORE TESTS PASSED!")
 SWIFT
 
 "$TEST_BIN"

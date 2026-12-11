@@ -162,7 +162,7 @@ private final class ActiveProcessGroup: @unchecked Sendable {
     private var processes: [Process] = []
     private var localSockets: [String] = []
     private var agentProxy: ScopedSSHAgentProxy?
-    private var remoteCleanupTarget: (consumerAlias: String, remoteSocketPath: String)?
+    private var remoteCleanupTarget: (consumerTargetArgs: [String], remoteSocketPath: String)?
     private var cancelled = false
 
     func addLocalSocket(_ path: String) {
@@ -204,9 +204,9 @@ private final class ActiveProcessGroup: @unchecked Sendable {
         proxy?.stop()
     }
 
-    func setRemoteAgentCleanup(consumerAlias: String, remoteSocketPath: String) {
+    func setRemoteAgentCleanup(consumerTargetArgs: [String], remoteSocketPath: String) {
         lock.lock()
-        remoteCleanupTarget = (consumerAlias, remoteSocketPath)
+        remoteCleanupTarget = (consumerTargetArgs, remoteSocketPath)
         lock.unlock()
     }
 
@@ -268,12 +268,12 @@ private final class ActiveProcessGroup: @unchecked Sendable {
 
         // Best-effort cleanup of the inert remote socket file on consumer (never blocks app quit)
         if cleanupRemoteSocket, let target = remoteCleanup {
-            Self.cleanupRemoteSocketBestEffort(consumerAlias: target.consumerAlias, remoteSocketPath: target.remoteSocketPath)
+            Self.cleanupRemoteSocketBestEffort(consumerTargetArgs: target.consumerTargetArgs, remoteSocketPath: target.remoteSocketPath)
         }
     }
 
-    private static func cleanupRemoteSocketBestEffort(consumerAlias: String, remoteSocketPath: String) {
-        guard !consumerAlias.hasPrefix("-"), remoteSocketPath.hasPrefix("/tmp/rt-a-") else { return }
+    private static func cleanupRemoteSocketBestEffort(consumerTargetArgs: [String], remoteSocketPath: String) {
+        guard !consumerTargetArgs.isEmpty, remoteSocketPath.hasPrefix("/tmp/rt-a-") else { return }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
         proc.arguments = [
@@ -283,9 +283,8 @@ private final class ActiveProcessGroup: @unchecked Sendable {
             "-o", "ControlPath=none",
             "-o", "ClearAllForwardings=yes",
             "-o", "Tunnel=no",
-            "-o", "ForkAfterAuthentication=no",
-            "--",
-            consumerAlias,
+            "-o", "ForkAfterAuthentication=no"
+        ] + consumerTargetArgs + [
             "rm -f \(remoteSocketPath)"
         ]
         proc.standardInput = FileHandle.nullDevice
@@ -334,6 +333,7 @@ public struct MenuBarSummary: Equatable, Sendable {
 @MainActor
 public final class RetunnelController: ObservableObject {
     @Published public private(set) var topology: SSHTopology
+    @Published public private(set) var nodeIdentities: [String: HostIdentity] = [:]
     @Published public private(set) var ghostHosts: [DiscoveredGhostHost] = []
     @Published public private(set) var ghostStates: [String: GhostActivationState] = [:]
     @Published public private(set) var isDiscovering: Bool = false
@@ -344,6 +344,7 @@ public final class RetunnelController: ObservableObject {
     @Published public private(set) var isProbing: Bool = false
     @Published public var lastNotice: String?
 
+    public let localIdentity: LocalMachineIdentity
     private var baseTopology: SSHTopology
     private var activatedRecords: [String: (node: SSHNode, ghost: DiscoveredGhostHost)] = [:]
     private var dismissedGhostIds = Set<String>()
@@ -360,9 +361,11 @@ public final class RetunnelController: ObservableObject {
 
     public init(configURL: URL = SSHConfigParser.defaultConfigURL) {
         self.configURL = configURL
+        self.localIdentity = LocalMachineIdentity.current()
         let initial = SSHConfigParser.loadTopology(from: configURL)
         self.baseTopology = initial
         self.topology = initial
+        self.seedIdentities(for: initial)
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
@@ -475,6 +478,55 @@ public final class RetunnelController: ObservableObject {
         }
     }
 
+    private func seedIdentities(for topo: SSHTopology) {
+        let knownHosts = SSHHostKeyHelper.loadKnownHostFingerprints()
+        var next: [String: HostIdentity] = [:]
+        for n in topo.nodes {
+            let seeded = SSHHostKeyHelper.seedIdentity(for: n, knownHosts: knownHosts, localIdentity: localIdentity)
+            if let existing = nodeIdentities[n.id] {
+                next[n.id] = seeded.merged(with: existing)
+            } else {
+                next[n.id] = seeded
+            }
+        }
+        nodeIdentities = next
+    }
+
+    private func mergeProbedIdentity(nodeId: String, hostname: String?, fingerprints: Set<String>) {
+        guard hostname != nil || !fingerprints.isEmpty else { return }
+        let base = nodeIdentities[nodeId] ?? HostIdentity(
+            canonicalHost: topology.node(id: nodeId)?.hostName ?? topology.node(id: nodeId)?.alias,
+            port: topology.node(id: nodeId)?.port ?? 22
+        )
+        let probed = HostIdentity(
+            canonicalHost: base.canonicalHost,
+            port: base.port,
+            remoteHostname: hostname,
+            hostKeyFingerprints: fingerprints
+        )
+        nodeIdentities[nodeId] = base.merged(with: probed)
+    }
+
+    /// Returns true if two topology nodes provably represent the same physical machine
+    /// (matching SSHD host key SHA-256 fingerprint, canonical `host:port`, or local Mac identity).
+    public func areSamePhysicalMachine(_ aId: String, _ bId: String) -> Bool {
+        if aId == bId { return true }
+        guard let a = topology.node(id: aId), let b = topology.node(id: bId) else { return false }
+        let idA = nodeIdentities[aId] ?? HostIdentity(canonicalHost: a.hostName ?? a.alias, port: a.port)
+        let idB = nodeIdentities[bId] ?? HostIdentity(canonicalHost: b.hostName ?? b.alias, port: b.port)
+        if a.isLocal {
+            return localIdentity.matches(alias: b.alias, hostName: b.hostName, fingerprints: idB.hostKeyFingerprints)
+        }
+        if b.isLocal {
+            return localIdentity.matches(alias: a.alias, hostName: a.hostName, fingerprints: idA.hostKeyFingerprints)
+        }
+        return idA.matchesPhysically(idB)
+    }
+
+    public func relayRoutePlan(consumerId: String, providerId: String) -> RelayRoutePlan? {
+        TopologyGraph.planRelayRoute(topology: topology, consumerId: consumerId, providerId: providerId)
+    }
+
     private func rebuildEffectiveTopology() {
         var nodes = baseTopology.nodes
         var edges = baseTopology.staticEdges
@@ -491,7 +543,9 @@ public final class RetunnelController: ObservableObject {
                 edges.append(edge)
             }
         }
-        topology = SSHTopology(nodes: nodes, staticEdges: edges)
+        let nextTopo = SSHTopology(nodes: nodes, staticEdges: edges)
+        topology = nextTopo
+        seedIdentities(for: nextTopo)
     }
 
     public func reloadConfig() {
@@ -590,6 +644,10 @@ public final class RetunnelController: ObservableObject {
             showNotice("SSH 别名格式不合法")
             return nil
         }
+        if areSamePhysicalMachine(consumerId, providerId) {
+            showNotice("\(consumer.displayName) 与 \(provider.displayName) 指向同一台物理设备，无需建隧道")
+            return nil
+        }
         if let existing = links.first(where: { $0.consumerId == consumerId && $0.providerId == providerId && $0.state.isLive }) {
             showNotice("\(consumer.displayName) ⇢ \(provider.displayName) 已有生效中的反向通道")
             return existing.id
@@ -601,6 +659,8 @@ public final class RetunnelController: ObservableObject {
         let linkId = UUID().uuidString.lowercased()
         let nowDate = Date()
         let nowMono = ContinuousClock.now
+        let plannedRoute = TopologyGraph.planRelayRoute(topology: topology, consumerId: consumer.id, providerId: provider.id)?.fullPathLabels
+            ?? [consumer.displayName, "This Mac", provider.displayName]
         let link = RelayLink(
             id: linkId,
             consumerId: consumer.id,
@@ -610,6 +670,7 @@ public final class RetunnelController: ObservableObject {
             providerUser: provider.effectiveUser,
             providerPort: provider.port,
             requestedTTL: ttl,
+            routePath: plannedRoute,
             createdAt: nowDate,
             expiresAt: nowDate.addingTimeInterval(ttl.seconds),
             deadline: nowMono.advanced(by: .seconds(ttl.seconds)),
@@ -728,6 +789,144 @@ public final class RetunnelController: ObservableObject {
         isProbing = false
     }
 
+    private struct ProbeResult: Sendable {
+        let state: NodeProbeState
+        let hostname: String?
+        let fingerprints: Set<String>
+    }
+
+    public func probeNode(id: String) {
+        guard let node = topology.node(id: id), !node.isLocal, !node.alias.hasPrefix("-") else { return }
+        probeStates[id] = .probing
+        let group = ActiveProcessGroup()
+        stoppingGroups[group.token] = group
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let res = await Self.probeSingleNode(node: node, group: group)
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                _ = self.stoppingGroups.removeValue(forKey: group.token)
+                self.probeStates[id] = res.state
+                self.mergeProbedIdentity(nodeId: id, hostname: res.hostname, fingerprints: res.fingerprints)
+                switch res.state {
+                case .reachable(let ms):
+                    let fpHint = self.nodeIdentities[id]?.shortFingerprint.map { " · \($0)" } ?? ""
+                    self.showNotice("\(node.displayName) 在线 · \(ms)ms\(fpHint)", autoDismissAfter: 3.5)
+                case .unreachable(let reason):
+                    self.showNotice("\(node.displayName) 不可达：\(reason)", autoDismissAfter: 4.0)
+                case .unknown, .probing:
+                    break
+                }
+            }
+        }
+    }
+
+    /// Runs a bounded, read-only end-to-end check on `consumer` through the active reverse port
+    /// to verify that passwordless SSH authentication into `provider` actually succeeds.
+    public func verifyRelay(linkId: String) {
+        guard let idx = links.firstIndex(where: { $0.id == linkId }),
+              links[idx].state == .active,
+              let remotePort = links[idx].remotePort,
+              let consumer = topology.node(id: links[idx].consumerId) else {
+            return
+        }
+        if case .verifying = links[idx].verificationState { return }
+        links[idx].verificationState = .verifying
+        let linkSnap = links[idx]
+        let group = ActiveProcessGroup()
+        stoppingGroups[group.token] = group
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let start = ContinuousClock.now
+            var consumerJumpAgentSock: String?
+            if case .activatedJumpCredential(let viaAlias) = consumer.accessMode {
+                consumerJumpAgentSock = await Self.bridgeRemoteJumpAgent(
+                    viaAlias: viaAlias,
+                    linkId: linkId,
+                    tag: "v",
+                    group: group
+                )
+            }
+
+            func shQuote(_ s: String) -> String {
+                "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'"
+            }
+
+            let agentPrefix = (linkSnap.remoteAgentSocket?.isEmpty == false)
+                ? "SSH_AUTH_SOCK=\(shQuote(linkSnap.remoteAgentSocket!)) "
+                : ""
+            let innerCmd = "\(agentPrefix)ssh -o BatchMode=yes -o ConnectTimeout=5 -o NumberOfPasswordPrompts=0 -o NoHostAuthenticationForLocalhost=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p \(remotePort) -l \(shQuote(linkSnap.providerUser)) 127.0.0.1 exit 0"
+
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            proc.arguments = [
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=6",
+                "-o", "ControlMaster=no",
+                "-o", "ControlPath=none",
+                "-o", "ClearAllForwardings=yes",
+                "-o", "Tunnel=no",
+                "-o", "ForkAfterAuthentication=no",
+                "-o", "NumberOfPasswordPrompts=0"
+            ] + Self.sshTargetArgs(for: consumer, jumpAgentSocket: consumerJumpAgentSock) + [
+                "/bin/sh -c \(shQuote(innerCmd))"
+            ]
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            let errPipe = Pipe()
+            let collector = StderrCollector()
+            proc.standardError = errPipe
+            errPipe.fileHandleForReading.readabilityHandler = { fh in
+                let d = fh.availableData
+                if d.isEmpty { fh.readabilityHandler = nil; return }
+                collector.append(d)
+            }
+
+            var result: RelayVerificationState = .failed("验证失败")
+            do {
+                if try group.launchAndRegister(proc) {
+                    let deadline = ContinuousClock.now.advanced(by: .seconds(9))
+                    while proc.isRunning && ContinuousClock.now < deadline {
+                        if group.isCancelled { proc.terminate(); break }
+                        try? await Task.sleep(nanoseconds: 50_000_000)
+                    }
+                    if proc.isRunning {
+                        proc.terminate()
+                        result = .failed("端到端验证超时")
+                    } else {
+                        try? await Task.sleep(nanoseconds: 30_000_000)
+                        if proc.terminationStatus == 0 {
+                            let dur = start.duration(to: .now)
+                            let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
+                            result = .verified(rttMs: ms)
+                        } else {
+                            result = .failed(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "端到端免密认证未通过"))
+                        }
+                    }
+                }
+            } catch {
+                result = .failed(error.localizedDescription)
+            }
+            errPipe.fileHandleForReading.readabilityHandler = nil
+            group.terminateAndWait(graceSeconds: 0.25, cleanupRemoteSocket: false)
+            let finalResult = result
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                _ = self.stoppingGroups.removeValue(forKey: group.token)
+                guard let liveIdx = self.links.firstIndex(where: { $0.id == linkId }) else { return }
+                self.links[liveIdx].verificationState = finalResult
+                switch finalResult {
+                case .verified(let ms):
+                    self.showNotice("端到端验证通过 · \(linkSnap.consumerName) → \(linkSnap.providerName) 免密直通（\(ms)ms）", autoDismissAfter: 4.5)
+                case .failed(let reason):
+                    self.showNotice("端到端验证失败：\(reason)", autoDismissAfter: 4.5)
+                case .idle, .verifying:
+                    break
+                }
+            }
+        }
+    }
+
     public func probeAllNodes() {
         guard !isProbing else { return }
         let targets = topology.nodes.filter { !$0.isLocal && !$0.alias.hasPrefix("-") }
@@ -747,7 +946,7 @@ public final class RetunnelController: ObservableObject {
             // Bounded concurrency (max 4 simultaneous probes)
             let maxConcurrent = 4
             var nextIdx = 0
-            await withTaskGroup(of: (String, NodeProbeState).self) { tg in
+            await withTaskGroup(of: (String, ProbeResult).self) { tg in
                 while nextIdx < min(maxConcurrent, targets.count) {
                     let node = targets[nextIdx]
                     nextIdx += 1
@@ -756,10 +955,11 @@ public final class RetunnelController: ObservableObject {
                         return (node.id, res)
                     }
                 }
-                for await (id, state) in tg {
+                for await (id, res) in tg {
                     await MainActor.run { [weak self] in
                         guard let self, self.probeGeneration == gen else { return }
-                        self.probeStates[id] = state
+                        self.probeStates[id] = res.state
+                        self.mergeProbedIdentity(nodeId: id, hostname: res.hostname, fingerprints: res.fingerprints)
                     }
                     if !probeGroup.isCancelled && nextIdx < targets.count {
                         let node = targets[nextIdx]
@@ -802,12 +1002,13 @@ public final class RetunnelController: ObservableObject {
         isDiscovering = false
     }
 
-    public func discoverOuterHosts(silentIfEmpty: Bool = false) {
+    public func discoverOuterHosts(forNodeId targetNodeId: String? = nil, silentIfEmpty: Bool = false) {
         guard !isDiscovering else { return }
         let candidates = topology.nodes.filter { node in
             guard !node.isLocal, !node.alias.hasPrefix("-") else { return false }
+            if let targetNodeId, node.id != targetNodeId { return false }
             if case .activatedJumpCredential = node.accessMode { return false }
-            if case .unreachable = probeStates[node.id] { return false }
+            if targetNodeId == nil, case .unreachable = probeStates[node.id] { return false }
             return true
         }
         guard !candidates.isEmpty else {
@@ -819,6 +1020,8 @@ public final class RetunnelController: ObservableObject {
         let gen = discoveryGeneration
         isDiscovering = true
         let existingSnapshot = topology.nodes
+        let identitiesSnapshot = nodeIdentities
+        let localIdSnapshot = localIdentity
         let dismissedSnapshot = dismissedGhostIds
         let discGroup = ActiveProcessGroup()
         activeDiscoveryGroup = discGroup
@@ -827,33 +1030,57 @@ public final class RetunnelController: ObservableObject {
             let maxConcurrent = 3
             var nextIdx = 0
             var collected: [DiscoveredGhostHost] = []
+            var totalFilteredSelf = 0
+            var totalFilteredDup = 0
+            var totalFilteredMultiHop = 0
 
-            await withTaskGroup(of: [DiscoveredGhostHost].self) { tg in
+            await withTaskGroup(of: DiscoveryOutcome.self) { tg in
                 while nextIdx < min(maxConcurrent, candidates.count) {
                     let node = candidates[nextIdx]
                     nextIdx += 1
                     tg.addTask {
-                        await Self.fetchOuterHosts(from: node, existingNodes: existingSnapshot, group: discGroup)
+                        await Self.fetchOuterHosts(
+                            from: node,
+                            existingNodes: existingSnapshot,
+                            identities: identitiesSnapshot,
+                            localIdentity: localIdSnapshot,
+                            group: discGroup
+                        )
                     }
                 }
-                for await batch in tg {
-                    collected.append(contentsOf: batch)
+                for await outcome in tg {
+                    collected.append(contentsOf: outcome.hosts)
+                    totalFilteredSelf += outcome.filteredSelfCount
+                    totalFilteredDup += outcome.filteredDuplicateCount
+                    totalFilteredMultiHop += outcome.filteredMultiHopCount
                     if !discGroup.isCancelled && nextIdx < candidates.count {
                         let node = candidates[nextIdx]
                         nextIdx += 1
                         tg.addTask {
-                            await Self.fetchOuterHosts(from: node, existingNodes: existingSnapshot, group: discGroup)
+                            await Self.fetchOuterHosts(
+                                from: node,
+                                existingNodes: existingSnapshot,
+                                identities: identitiesSnapshot,
+                                localIdentity: localIdSnapshot,
+                                group: discGroup
+                            )
                         }
                     }
                 }
             }
 
-            // Deduplicate globally by alias (preferring direct Ring-1 parents) and exclude dismissed hosts
+            // Deduplicate globally by alias AND canonical host:port (preferring direct Ring-1 parents)
             var seenAliases = Set<String>()
+            var seenEndpoints = Set<String>()
             let finalGhosts = collected.filter { ghost in
                 guard !dismissedSnapshot.contains(ghost.id) else { return false }
-                return seenAliases.insert(ghost.alias.lowercased()).inserted
+                guard seenAliases.insert(ghost.alias.lowercased()).inserted else { return false }
+                if let ep = HostIdentity(canonicalHost: ghost.hostName ?? ghost.alias, port: ghost.port).endpointKey {
+                    guard seenEndpoints.insert(ep).inserted else { return false }
+                }
+                return true
             }
+            let filteredTotal = totalFilteredSelf + totalFilteredDup + totalFilteredMultiHop
 
             await MainActor.run { [weak self] in
                 guard let self, self.discoveryGeneration == gen else { return }
@@ -862,11 +1089,24 @@ public final class RetunnelController: ObservableObject {
                     self.activeDiscoveryGroup = nil
                 }
                 let liveExisting = Set(self.topology.nodes.map { $0.alias.lowercased() })
-                self.ghostHosts = finalGhosts.filter { !liveExisting.contains($0.alias.lowercased()) }
-                if !self.ghostHosts.isEmpty {
-                    self.showNotice("外围雷达发现 \(self.ghostHosts.count) 台可激活借道机（虚线卡片点击即可激活）", autoDismissAfter: 4.5)
+                let mergedGhosts: [DiscoveredGhostHost]
+                if let targetNodeId {
+                    // Replace only the scanned node's ghosts while preserving other jump hubs' ghosts
+                    let kept = self.ghostHosts.filter { $0.viaNodeId != targetNodeId }
+                    let fresh = finalGhosts.filter { !liveExisting.contains($0.alias.lowercased()) }
+                    var seen = Set(kept.map { $0.alias.lowercased() })
+                    mergedGhosts = kept + fresh.filter { seen.insert($0.alias.lowercased()).inserted }
+                } else {
+                    mergedGhosts = finalGhosts.filter { !liveExisting.contains($0.alias.lowercased()) }
+                }
+                self.ghostHosts = mergedGhosts
+
+                let filterSuffix = filteredTotal > 0 ? "（已自动过滤 \(filteredTotal) 台本机/重复/二跳项）" : ""
+                let newCount = targetNodeId != nil ? finalGhosts.count : self.ghostHosts.count
+                if newCount > 0 {
+                    self.showNotice("外围雷达发现 \(newCount) 台 1 跳直连下游\(filterSuffix)", autoDismissAfter: 4.5)
                 } else if !silentIfEmpty {
-                    self.showNotice("未在外围主机 ~/.ssh/config 中发现新的下游主机", autoDismissAfter: 3.5)
+                    self.showNotice("未发现新的 1 跳直连下游主机\(filterSuffix)", autoDismissAfter: 3.5)
                 }
             }
         }
@@ -901,20 +1141,20 @@ public final class RetunnelController: ObservableObject {
             let directRes = await Self.probeSingleNode(node: candidateProxyNode, group: probeGroup)
 
             enum ActivationOutcome {
-                case proxyJump(rttMs: Int)
-                case jumpCredential(rttMs: Int)
+                case proxyJump(rttMs: Int, hostname: String?, fingerprints: Set<String>)
+                case jumpCredential(rttMs: Int, hostname: String?, fingerprints: Set<String>)
                 case failed(String)
             }
 
             let outcome: ActivationOutcome
-            switch directRes {
+            switch directRes.state {
             case .reachable(let rtt):
-                outcome = .proxyJump(rttMs: rtt)
+                outcome = .proxyJump(rttMs: rtt, hostname: directRes.hostname, fingerprints: directRes.fingerprints)
             case .unreachable(let reason):
                 // 2. Fallback: check whether `viaAlias` itself holds the key to reach `ghost.alias`
                 let hopRes = await Self.probeViaJumpCredential(viaAlias: ghost.viaAlias, targetAlias: ghost.alias, group: probeGroup)
-                if case .reachable(let hopRtt) = hopRes {
-                    outcome = .jumpCredential(rttMs: hopRtt)
+                if case .reachable(let hopRtt) = hopRes.state {
+                    outcome = .jumpCredential(rttMs: hopRtt, hostname: hopRes.hostname, fingerprints: hopRes.fingerprints)
                 } else {
                     outcome = .failed(reason)
                 }
@@ -926,7 +1166,7 @@ public final class RetunnelController: ObservableObject {
                 guard let self else { return }
                 _ = self.stoppingGroups.removeValue(forKey: probeGroup.token)
                 switch outcome {
-                case .proxyJump(let rtt):
+                case .proxyJump(let rtt, let rHost, let rFps):
                     var persisted = false
                     if persistToConfig {
                         do {
@@ -959,6 +1199,7 @@ public final class RetunnelController: ObservableObject {
                     self.ghostStates.removeValue(forKey: ghost.id)
                     self.probeStates[node.id] = .reachable(rttMs: rtt)
                     self.rebuildEffectiveTopology()
+                    self.mergeProbedIdentity(nodeId: node.id, hostname: rHost, fingerprints: rFps)
                     self.showNotice(
                         persisted
                             ? "已激活 \(ghost.alias) 并同步到 ~/.ssh/retunnel.conf（终端也可直接 ssh \(ghost.alias)）"
@@ -966,7 +1207,7 @@ public final class RetunnelController: ObservableObject {
                         autoDismissAfter: 4.5
                     )
 
-                case .jumpCredential(let rtt):
+                case .jumpCredential(let rtt, let rHost, let rFps):
                     let node = SSHNode(
                         id: ghost.alias,
                         alias: ghost.alias,
@@ -983,6 +1224,7 @@ public final class RetunnelController: ObservableObject {
                     self.ghostStates.removeValue(forKey: ghost.id)
                     self.probeStates[node.id] = .reachable(rttMs: rtt)
                     self.rebuildEffectiveTopology()
+                    self.mergeProbedIdentity(nodeId: node.id, hostname: rHost, fingerprints: rFps)
                     self.showNotice("已通过 \(ghost.viaDisplayName) 跳板凭证激活 \(ghost.alias)（支持双向免密反向 SSH · \(rtt)ms）", autoDismissAfter: 4.5)
 
                 case .failed(let reason):
@@ -1088,13 +1330,35 @@ public final class RetunnelController: ObservableObject {
         ]
     }
 
+    /// Zero-intrusion read-only POSIX one-liner piggybacked onto node probes to capture
+    /// remote short hostname (`RTID:`) and SSHD public host keys (`RTPUB:`), which we hash
+    /// locally in Swift into OpenSSH `SHA256:...` fingerprints (pure SSH `Core ID`).
+    private nonisolated static let identityProbeShellCmd =
+        "/bin/sh -c 'h=$(hostname -s 2>/dev/null || hostname 2>/dev/null || true); " +
+        "[ -n \"$h\" ] && printf \"RTID:%s\\n\" \"$h\"; " +
+        "for f in /etc/ssh/ssh_host_ed25519_key.pub /etc/ssh/ssh_host_rsa_key.pub /etc/ssh/ssh_host_ecdsa_key.pub; do " +
+        "[ -r \"$f\" ] && while IFS= read -r l; do printf \"RTPUB:%s\\n\" \"$l\"; done < \"$f\"; " +
+        "done; true'"
+
     private nonisolated static func fetchOuterHosts(
         from viaNode: SSHNode,
         existingNodes: [SSHNode],
+        identities: [String: HostIdentity],
+        localIdentity: LocalMachineIdentity,
         group: ActiveProcessGroup
-    ) async -> [DiscoveredGhostHost] {
+    ) async -> DiscoveryOutcome {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        // Read user's SSH config + config.d (excluding Retunnel-generated retunnel.conf)
+        // plus non-hashed known_hosts entries for fingerprint deduplication.
+        let remoteScript =
+            "cat \"$HOME/.ssh/config\" 2>/dev/null; " +
+            "for f in \"$HOME/.ssh/config.d\"/*; do " +
+            "b=$(basename \"$f\"); [ -f \"$f\" ] && [ \"$b\" != \"retunnel.conf\" ] && cat \"$f\" 2>/dev/null; " +
+            "done; " +
+            "printf '\\n__RETUNNEL_KNOWN_HOSTS__\\n'; " +
+            "[ -r \"$HOME/.ssh/known_hosts\" ] && head -n 400 \"$HOME/.ssh/known_hosts\" 2>/dev/null; " +
+            "true"
         proc.arguments = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=6",
@@ -1105,7 +1369,7 @@ public final class RetunnelController: ObservableObject {
             "-o", "ForkAfterAuthentication=no",
             "-o", "NumberOfPasswordPrompts=0"
         ] + sshTargetArgs(for: viaNode) + [
-            "/bin/sh -c 'cat \"$HOME/.ssh/config\" 2>/dev/null; for f in \"$HOME/.ssh/config.d\"/*; do [ -f \"$f\" ] && cat \"$f\" 2>/dev/null; done; true'"
+            "/bin/sh -c '\(remoteScript.replacingOccurrences(of: "'", with: "'\\''"))'"
         ]
         proc.standardInput = FileHandle.nullDevice
         let outPipe = Pipe()
@@ -1125,11 +1389,11 @@ public final class RetunnelController: ObservableObject {
             let launched = try group.launchAndRegister(proc)
             guard launched else {
                 outPipe.fileHandleForReading.readabilityHandler = nil
-                return []
+                return DiscoveryOutcome(hosts: [])
             }
         } catch {
             outPipe.fileHandleForReading.readabilityHandler = nil
-            return []
+            return DiscoveryOutcome(hosts: [])
         }
 
         let deadline = ContinuousClock.now.advanced(by: .seconds(8))
@@ -1137,7 +1401,7 @@ public final class RetunnelController: ObservableObject {
             if group.isCancelled {
                 proc.terminate()
                 outPipe.fileHandleForReading.readabilityHandler = nil
-                return []
+                return DiscoveryOutcome(hosts: [])
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -1146,19 +1410,38 @@ public final class RetunnelController: ObservableObject {
             try? await Task.sleep(nanoseconds: 120_000_000)
             if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
             outPipe.fileHandleForReading.readabilityHandler = nil
-            return []
+            return DiscoveryOutcome(hosts: [])
         }
 
         try? await Task.sleep(nanoseconds: 30_000_000)
         outPipe.fileHandleForReading.readabilityHandler = nil
-        guard proc.terminationStatus == 0 else { return [] }
+        guard proc.terminationStatus == 0 else { return DiscoveryOutcome(hosts: []) }
 
-        let configText = outCollector.snapshot()
-        guard !configText.isEmpty else { return [] }
-        return RemoteHostDiscovery.parseDiscoveredHosts(
+        let rawOutput = outCollector.snapshot()
+        guard !rawOutput.isEmpty else { return DiscoveryOutcome(hosts: []) }
+
+        let sentinel = "__RETUNNEL_KNOWN_HOSTS__"
+        let configText: String
+        let remoteKnownHosts: [String: Set<String>]
+        if let range = rawOutput.range(of: sentinel) {
+            configText = String(rawOutput[..<range.lowerBound])
+            let khText = String(rawOutput[range.upperBound...])
+            remoteKnownHosts = SSHHostKeyHelper.parseKnownHosts(khText)
+        } else {
+            configText = rawOutput
+            remoteKnownHosts = [:]
+        }
+
+        guard !configText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return DiscoveryOutcome(hosts: [])
+        }
+        return RemoteHostDiscovery.discover(
             configText: configText,
             viaNode: viaNode,
-            existingNodes: existingNodes
+            existingNodes: existingNodes,
+            identities: identities,
+            localIdentity: localIdentity,
+            remoteKnownHosts: remoteKnownHosts
         )
     }
 
@@ -1166,14 +1449,14 @@ public final class RetunnelController: ObservableObject {
         viaAlias: String,
         targetAlias: String,
         group: ActiveProcessGroup
-    ) async -> NodeProbeState {
+    ) async -> ProbeResult {
         guard RemoteHostDiscovery.isSafeToken(viaAlias), RemoteHostDiscovery.isSafeToken(targetAlias) else {
-            return .unreachable("主机别名格式不合法")
+            return ProbeResult(state: .unreachable("主机别名格式不合法"), hostname: nil, fingerprints: [])
         }
         let start = ContinuousClock.now
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-        let inner = "\(remoteAgentDiscoveryPreamble); exec ssh -o BatchMode=yes -o ConnectTimeout=5 -o NumberOfPasswordPrompts=0 -- \(targetAlias) exit 0"
+        let inner = "\(remoteAgentDiscoveryPreamble); exec ssh -o BatchMode=yes -o ConnectTimeout=5 -o NumberOfPasswordPrompts=0 -- \(targetAlias) '\(identityProbeShellCmd.replacingOccurrences(of: "'", with: "'\\''"))'"
         proc.arguments = [
             "-o", "BatchMode=yes",
             "-o", "ConnectTimeout=6",
@@ -1188,7 +1471,14 @@ public final class RetunnelController: ObservableObject {
             "/bin/sh -c '\(inner.replacingOccurrences(of: "'", with: "'\\''"))'"
         ]
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let outCollector = StderrCollector()
+        proc.standardOutput = outPipe
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let d = fh.availableData
+            if d.isEmpty { fh.readabilityHandler = nil; return }
+            outCollector.append(d)
+        }
         let errPipe = Pipe()
         let collector = StderrCollector()
         proc.standardError = errPipe
@@ -1199,35 +1489,45 @@ public final class RetunnelController: ObservableObject {
         }
         do {
             guard try group.launchAndRegister(proc) else {
+                outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                return .unknown
+                return ProbeResult(state: .unknown, hostname: nil, fingerprints: [])
             }
         } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return .unreachable(error.localizedDescription)
+            return ProbeResult(state: .unreachable(error.localizedDescription), hostname: nil, fingerprints: [])
         }
         let deadline = ContinuousClock.now.advanced(by: .seconds(9))
         while proc.isRunning && ContinuousClock.now < deadline {
             if group.isCancelled {
                 proc.terminate()
+                outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                return .unknown
+                return ProbeResult(state: .unknown, hostname: nil, fingerprints: [])
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
         if proc.isRunning {
             proc.terminate()
+            outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return .unreachable("二级跳板探测超时")
+            return ProbeResult(state: .unreachable("二级跳板探测超时"), hostname: nil, fingerprints: [])
         }
         try? await Task.sleep(nanoseconds: 30_000_000)
+        outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
         if proc.terminationStatus == 0 {
             let dur = start.duration(to: .now)
             let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
-            return .reachable(rttMs: ms)
+            let parsed = SSHHostKeyHelper.parseProbeIdentityOutput(outCollector.snapshot())
+            return ProbeResult(state: .reachable(rttMs: ms), hostname: parsed.hostname, fingerprints: parsed.fingerprints)
         }
-        return .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "跳板机无法免密连入目标"))
+        return ProbeResult(
+            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "跳板机无法免密连入目标")),
+            hostname: nil,
+            fingerprints: []
+        )
     }
 
     /// Discovers a live ssh-agent socket on `viaAlias` and forwards it to a private local Unix socket
@@ -1308,7 +1608,7 @@ public final class RetunnelController: ObservableObject {
         return nil
     }
 
-    private nonisolated static func probeSingleNode(node: SSHNode, group: ActiveProcessGroup) async -> NodeProbeState {
+    private nonisolated static func probeSingleNode(node: SSHNode, group: ActiveProcessGroup) async -> ProbeResult {
         if case .activatedJumpCredential(let viaAlias) = node.accessMode {
             return await probeViaJumpCredential(viaAlias: viaAlias, targetAlias: node.alias, group: group)
         }
@@ -1325,10 +1625,20 @@ public final class RetunnelController: ObservableObject {
             "-o", "ForkAfterAuthentication=no",
             "-o", "NumberOfPasswordPrompts=0"
         ] + sshTargetArgs(for: node) + [
-            "exit 0"
+            identityProbeShellCmd
         ]
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
+        let outPipe = Pipe()
+        let outCollector = StderrCollector()
+        proc.standardOutput = outPipe
+        outPipe.fileHandleForReading.readabilityHandler = { fh in
+            let data = fh.availableData
+            if data.isEmpty {
+                fh.readabilityHandler = nil
+                return
+            }
+            outCollector.append(data)
+        }
         let errPipe = Pipe()
         let collector = StderrCollector()
         proc.standardError = errPipe
@@ -1344,21 +1654,24 @@ public final class RetunnelController: ObservableObject {
         do {
             let launched = try group.launchAndRegister(proc)
             guard launched else {
+                outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                return .unknown
+                return ProbeResult(state: .unknown, hostname: nil, fingerprints: [])
             }
         } catch {
+            outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return .unreachable(error.localizedDescription)
+            return ProbeResult(state: .unreachable(error.localizedDescription), hostname: nil, fingerprints: [])
         }
 
-        // Whole-operation deadline (6s) with concurrent stderr drain (never deadlocks)
+        // Whole-operation deadline (6s) with concurrent stdout/stderr drain (never deadlocks)
         let deadline = ContinuousClock.now.advanced(by: .seconds(6))
         while proc.isRunning && ContinuousClock.now < deadline {
             if group.isCancelled {
                 proc.terminate()
+                outPipe.fileHandleForReading.readabilityHandler = nil
                 errPipe.fileHandleForReading.readabilityHandler = nil
-                return .unknown
+                return ProbeResult(state: .unknown, hostname: nil, fingerprints: [])
             }
             try? await Task.sleep(nanoseconds: 50_000_000)
         }
@@ -1366,20 +1679,27 @@ public final class RetunnelController: ObservableObject {
             proc.terminate()
             try? await Task.sleep(nanoseconds: 150_000_000)
             if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            outPipe.fileHandleForReading.readabilityHandler = nil
             errPipe.fileHandleForReading.readabilityHandler = nil
-            return .unreachable("连接超时")
+            return ProbeResult(state: .unreachable("连接超时"), hostname: nil, fingerprints: [])
         }
 
-        // Brief drain window for trailing stderr bytes
+        // Brief drain window for trailing bytes
         try? await Task.sleep(nanoseconds: 30_000_000)
+        outPipe.fileHandleForReading.readabilityHandler = nil
         errPipe.fileHandleForReading.readabilityHandler = nil
 
         if proc.terminationStatus == 0 {
             let dur = start.duration(to: .now)
             let ms = max(1, Int(Double(dur.components.seconds) * 1000 + Double(dur.components.attoseconds) / 1e15))
-            return .reachable(rttMs: ms)
+            let parsed = SSHHostKeyHelper.parseProbeIdentityOutput(outCollector.snapshot())
+            return ProbeResult(state: .reachable(rttMs: ms), hostname: parsed.hostname, fingerprints: parsed.fingerprints)
         }
-        return .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "无法连通"))
+        return ProbeResult(
+            state: .unreachable(RelayErrorClassifier.classify(stderr: collector.snapshot(), fallback: "无法连通")),
+            hostname: nil,
+            fingerprints: []
+        )
     }
 
     private nonisolated static func runRelaySetup(
@@ -1678,7 +1998,16 @@ public final class RetunnelController: ObservableObject {
         }
 
         if let remoteSock = finalRemoteAgentSocket {
-            group.setRemoteAgentCleanup(consumerAlias: consumer.alias, remoteSocketPath: remoteSock)
+            // Note: jump-credential consumer's temporary jump-agent socket is torn down with `group`,
+            // so best-effort remote rm runs for native and ProxyJump consumers.
+            if case .activatedJumpCredential = consumer.accessMode {
+                // Inert socket in /tmp will be overwritten by StreamLocalBindUnlink on reuse
+            } else {
+                group.setRemoteAgentCleanup(
+                    consumerTargetArgs: sshTargetArgs(for: consumer),
+                    remoteSocketPath: remoteSock
+                )
+            }
         }
 
         let resolvedRemoteAgentSocket = finalRemoteAgentSocket
